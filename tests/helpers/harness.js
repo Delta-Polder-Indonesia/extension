@@ -751,9 +751,11 @@ function runScript(sandbox, file) {
 }
 
 /** Muat content.js; mengembalikan hook uji, API publik, dan stub dokumen. */
-function loadContent() {
+function loadContent(options) {
+  const opts = options || {};
   const doc = new StubDocument();
   const { win } = createWindow(doc);
+  if (opts.chrome) win.chrome = opts.chrome;
   win.__IC_TEST__ = true;
   const sandbox = vm.createContext(win);
   runScript(sandbox, 'content.js');
@@ -811,8 +813,8 @@ function loadBackground(options) {
   const state = { active: opts.active !== false, getRejects: false, captureResult: 'data:image/png;base64,AAAA' };
 
   function replyFor(msg) {
-    if (msg.type === 'IC_QUERY') return { active: false, mode: 'lengkap' };
-    if (msg.type === 'IC_TOGGLE') return { active: !!msg.active, mode: 'lengkap' };
+    if (msg.type === 'IC_QUERY') return { active: false, mode: 'lengkap', panel: false };
+    if (msg.type === 'IC_TOGGLE') return { ok: true, active: false, mode: 'lengkap', panel: !!msg.open };
     if (msg.type === 'IC_COLOR_QUERY') return { ok: true, open: false, busy: false };
     if (msg.type === 'IC_COLOR_TOGGLE') return { ok: true, open: !!msg.open, busy: false };
     return null;

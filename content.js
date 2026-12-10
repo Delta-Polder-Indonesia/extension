@@ -1,14 +1,17 @@
 /* Inspect Copy - content script (Manifest V3)
  *
  * Mode inspeksi klik-untuk-menyalin:
- *   1. Hover   -> kotak sorotan + tooltip <tag#id.class> beserta ukurannya.
- *   2. Panel   -> badge INSPECT: ON membuka pemilih mode salinan
- *                 (Lengkap, CSS, Tailwind, HTML, Aset/Warna), bisa juga tombol 1-5.
- *   3. Klik    -> cegah aksi bawaan, salin data sesuai mode ke clipboard.
- *   4. Escape  -> keluar dari mode inspeksi.
+ *   1. Panel   -> kartu INSPEKSI TOOLS (ikon toolbar / Alt+Shift+I, atau badge):
+ *                 format salinan, toggle "Bungkus dalam selector", Detektor Warna.
+ *   2. Mulai   -> tombol "Mulai periksa" menyalakan mode inspeksi dan menutup
+ *                 kartu otomatis.
+ *   3. Hover   -> kotak sorotan + kartu ringkasan CSS elemen (Tata letak,
+ *                 Tipografi, Kotak & efek). P menyematkan kartu.
+ *   4. Klik    -> cegah aksi bawaan, salin data sesuai format ke clipboard.
+ *   5. Escape  -> keluar dari mode inspeksi (atau menutup panel bila mode mati).
  *
  * Vanilla JavaScript, tanpa dependensi eksternal, tanpa emoji.
- * Antarmuka flat: border tipis, tanpa gradien, tanpa glow, tanpa bayangan.
+ * Antarmuka: panel bertema gelap, kartu hover terang, sudut membulat.
  */
 
 (function () {
@@ -20,17 +23,21 @@
   var MAX_HTML = 500;
   var MAX_SVG = 2000;
   var TOAST_MS = 1500;
+  // Batas baris per bagian kartu hover agar kartu tidak menutupi halaman.
+  var MAX_TIP_ROWS = 8;
   // Hanya elemen UI milik ekstensi ini. Atribut halaman seperti [data-ui]
   // tidak boleh ikut dicocokkan: elemen situs akan gagal diinspeksi dan
   // kliknya tetap lolos ke handler halaman.
   var UI_SELECTOR = '[data-ic-ui],[data-ic-color-host]';
 
+  // Urutan mengikuti segmented control di panel: All, Tailwind, CSS, HTML, Asset.
+  // Tombol 1-5 memilih mode sesuai urutan ini.
   var MODES = [
-    { id: 'lengkap', label: 'Lengkap', badge: 'FUL', desc: 'Identitas, CSS, Tailwind, aset, warna, HTML' },
-    { id: 'css', label: 'CSS', badge: 'CSS', desc: 'Blok CSS siap tempel dari computed style' },
+    { id: 'lengkap', label: 'All', badge: 'FUL', desc: 'Identitas, CSS, Tailwind, aset, warna, HTML' },
     { id: 'tailwind', label: 'Tailwind', badge: 'TW', desc: 'Utility class hasil konversi computed style' },
+    { id: 'css', label: 'CSS', badge: 'CSS', desc: 'Blok CSS siap tempel dari computed style' },
     { id: 'html', label: 'HTML', badge: 'HTM', desc: 'outerHTML elemen, maksimum 500 karakter' },
-    { id: 'aset', label: 'Aset/Warna', badge: 'AST', desc: 'Kode SVG, URL media, warna HEX dan RGB' }
+    { id: 'aset', label: 'Asset', badge: 'AST', desc: 'Kode SVG, URL media, warna HEX dan RGB' }
   ];
   var DEFAULT_MODE = 'lengkap';
 
@@ -43,6 +50,13 @@
   var mode = DEFAULT_MODE;
   var hovered = null;
   var panelOpen = false;
+  // Kartu hover yang sedang disematkan (P) tidak lagi mengikuti kursor.
+  var pinned = false;
+  // "Bungkus dalam selector": blok CSS yang disalin diawali selector elemen.
+  var wrapSelector = true;
+  // Posisi kursor terakhir (clientX/clientY) untuk menaruh kartu di dekat
+  // kursor bila elemen yang disorot terlalu besar untuk diberi kartu di atas/bawah.
+  var pointer = null;
   var copiedTimer = null;
   var toastTimer = null;
   var listeners = [];
@@ -56,26 +70,43 @@
     return el;
   }
 
+  /** Elemen anak dengan class (dan teks opsional), langsung dipasang ke parent. */
+  function child(parent, className, tag, text) {
+    var el = make(className, tag);
+    if (text !== undefined) el.textContent = text;
+    parent.appendChild(el);
+    return el;
+  }
+
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+
+  /** Ikon SVG satu-path; semuanya dekoratif (aria-hidden). */
+  function svgIcon(size, attrs, pathData) {
+    var svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    for (var key in attrs) {
+      if (Object.prototype.hasOwnProperty.call(attrs, key)) svg.setAttribute(key, attrs[key]);
+    }
+    var path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', pathData);
+    svg.appendChild(path);
+    return svg;
+  }
+
   var box = make('ic-box');
 
+  // Kartu ringkasan CSS yang mengikuti elemen yang disorot. Isi badan dibangun
+  // ulang di renderTip() setiap kali elemen yang disorot berganti.
   var tip = make('ic-tip');
-  var tipTag = document.createElement('span');
-  tipTag.className = 'ic-tip-tag';
-  var tipSep = document.createElement('span');
-  tipSep.className = 'ic-tip-sep';
-  tipSep.textContent = '/';
-  var tipSize = document.createElement('span');
-  tipSize.className = 'ic-tip-size';
-  var tipSep2 = document.createElement('span');
-  tipSep2.className = 'ic-tip-sep';
-  tipSep2.textContent = '/';
-  var tipMode = document.createElement('span');
-  tipMode.className = 'ic-tip-mode';
-  tip.appendChild(tipTag);
-  tip.appendChild(tipSep);
-  tip.appendChild(tipSize);
-  tip.appendChild(tipSep2);
-  tip.appendChild(tipMode);
+  var tipHead = child(tip, 'ic-tip-head');
+  var tipTag = child(tipHead, 'ic-tip-tag', 'span');
+  var tipSize = child(tipHead, 'ic-tip-size', 'span');
+  var tipBody = child(tip, 'ic-tip-body');
+  var tipFoot = child(tip, 'ic-tip-foot');
 
   var badge = make('ic-badge');
   badge.setAttribute('role', 'button');
@@ -83,174 +114,133 @@
   badge.setAttribute('aria-expanded', 'false');
   badge.setAttribute('aria-controls', 'ic-copy-panel');
   badge.setAttribute('aria-keyshortcuts', 'Alt+Shift+I');
-  badge.setAttribute('title', 'Buka lembar mode salinan (klik / Enter)');
-  var dot = document.createElement('span');
-  dot.className = 'ic-dot';
-  var badgeState = document.createElement('span');
-  badgeState.textContent = 'INSPECT: ON';
-  var badgeMode = document.createElement('span');
-  badgeMode.className = 'ic-badge-mode';
-  var badgeHint = document.createElement('span');
-  badgeHint.className = 'ic-badge-hint';
-  badgeHint.textContent = 'ESC';
-  badge.appendChild(dot);
-  badge.appendChild(badgeState);
-  badge.appendChild(badgeMode);
-  badge.appendChild(badgeHint);
+  badge.setAttribute('title', 'Buka panel Inspeksi Tools (klik / Enter)');
+  child(badge, 'ic-dot', 'span');
+  child(badge, 'ic-badge-state', 'span', 'INSPEKSI: ON');
+  var badgeMode = child(badge, 'ic-badge-mode', 'span');
+  child(badge, 'ic-badge-hint', 'span', 'ESC');
 
+  // Panel utama: kartu INSPEKSI TOOLS. Dibuka lewat ikon toolbar / Alt+Shift+I
+  // atau badge; tombol "Mulai periksa" menyalakan mode dan menutup kartu ini.
   var panel = make('ic-panel');
   panel.id = 'ic-copy-panel';
   panel.setAttribute('role', 'dialog');
-  panel.setAttribute('aria-label', 'Lembar mode salinan Inspect Copy');
-  var panelHead = document.createElement('div');
-  panelHead.className = 'ic-panel-head';
-  var headTitle = document.createElement('span');
-  headTitle.textContent = 'Mode salinan';
-  var headHint = document.createElement('span');
-  headHint.className = 'ic-panel-count';
-  headHint.textContent = '01 / 05';
-  panelHead.appendChild(headTitle);
-  panelHead.appendChild(headHint);
-  panel.appendChild(panelHead);
+  panel.setAttribute('aria-label', 'Panel Inspeksi Tools');
 
-  // Lembar target: menunjukkan elemen yang akan disalin sebelum klik.
-  var target = make('ic-target');
-  var targetTop = document.createElement('div');
-  targetTop.className = 'ic-target-top';
-  var targetLabel = document.createElement('span');
-  targetLabel.className = 'ic-target-label';
-  targetLabel.textContent = 'Target';
-  var targetSize = document.createElement('span');
-  targetSize.className = 'ic-target-size';
-  targetTop.appendChild(targetLabel);
-  targetTop.appendChild(targetSize);
-  var targetName = document.createElement('div');
-  targetName.className = 'ic-target-name';
-  target.appendChild(targetTop);
-  target.appendChild(targetName);
-  panel.appendChild(target);
+  var cardHead = child(panel, 'ic-card-head');
+  var brand = child(cardHead, 'ic-card-brand');
+  var logo = child(brand, 'ic-card-logo');
+  logo.appendChild(svgIcon(20, { fill: '#e3e3e3' },
+    'M4,21q-0.82,0-1.41-0.59T2,19V7H4V19H19v2H4Zm4-4q-0.82,0-1.41-0.59T6,15V3H23V15q0,0.82-0.59,1.41T21,17H8Zm0-2H21V5H8V15Zm2-3h4V7H10v5Zm5,0h4V10H15v2Zm0-3h4V7H15V9ZM8,15V5V15Z'));
+  child(brand, 'ic-card-title', 'h1', 'INSPEKSI TOOLS');
+  var versionBadge = child(cardHead, 'ic-card-version', 'span', 'V2.1.0');
 
-  var modeList = make('ic-mode-list');
+  var cardBody = child(panel, 'ic-card-body');
+
+  var startBtn = child(cardBody, 'ic-start', 'button');
+  startBtn.type = 'button';
+  var startCursor = svgIcon(21, {
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '2.2',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round'
+  }, 'M4 4l7.07 17 2.51-7.39L21 11.07z');
+  startCursor.setAttribute('class', 'ic-icon ic-icon-cursor');
+  var startStop = svgIcon(21, { fill: 'currentColor' }, 'M7 7h10v10H7z');
+  startStop.setAttribute('class', 'ic-icon ic-icon-stop');
+  startBtn.appendChild(startCursor);
+  startBtn.appendChild(startStop);
+  var startLabel = child(startBtn, 'ic-start-label', 'span', 'Mulai periksa');
+  startBtn.addEventListener('click', function (e) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (active) {
+      deactivate();
+      return;
+    }
+    activate();
+    closePanel();
+  });
+
+  var cardDesc = child(cardBody, 'ic-card-desc', 'p');
+  cardDesc.appendChild(document.createTextNode('Arahkan kursor ke elemen mana pun di halaman'));
+  cardDesc.appendChild(document.createElement('br'));
+  cardDesc.appendChild(document.createTextNode('untuk melihat CSS-nya. Klik untuk menyalin.'));
+
+  var settings = child(cardBody, 'ic-settings');
+  var rowMode = child(settings, 'ic-set-row');
+  child(rowMode, 'ic-set-label', 'span', 'Klik menyalin');
+  var modeList = child(rowMode, 'ic-seg');
   modeList.setAttribute('role', 'radiogroup');
   modeList.setAttribute('aria-label', 'Format hasil salinan');
-  panel.appendChild(modeList);
 
   var modeButtons = [];
-  MODES.forEach(function (item, i) {
+  MODES.forEach(function (item) {
     var btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'ic-mode';
+    btn.className = 'ic-seg-btn';
     btn.setAttribute('role', 'radio');
     btn.setAttribute('aria-checked', 'false');
     btn.setAttribute('data-mode', item.id);
-
-    var key = document.createElement('span');
-    key.className = 'ic-mode-key';
-    key.textContent = String(i + 1);
-
-    var text = document.createElement('span');
-    text.className = 'ic-mode-text';
-    var name = document.createElement('span');
-    name.className = 'ic-mode-name';
-    name.textContent = item.label;
-    var desc = document.createElement('span');
-    desc.className = 'ic-mode-desc';
-    desc.textContent = item.desc;
-    text.appendChild(name);
-    text.appendChild(desc);
-
-    var code = document.createElement('span');
-    code.className = 'ic-mode-code';
-    code.textContent = item.badge;
-
-    btn.appendChild(key);
-    btn.appendChild(text);
-    btn.appendChild(code);
+    btn.setAttribute('title', item.desc);
+    btn.textContent = item.label;
     btn.addEventListener('click', function (e) {
       e.preventDefault();
       e.stopPropagation();
       setMode(item.id);
-      if (hovered && active) paint(hovered);
     });
     modeList.appendChild(btn);
     modeButtons.push(btn);
   });
 
-  var panelFoot = document.createElement('div');
-  panelFoot.className = 'ic-panel-foot';
-  var copyTargetBtn = document.createElement('button');
-  copyTargetBtn.type = 'button';
-  copyTargetBtn.className = 'ic-btn-primary';
-  copyTargetBtn.textContent = 'Salin target';
-  copyTargetBtn.disabled = true;
-  copyTargetBtn.addEventListener('click', function (e) {
+  child(settings, 'ic-set-divider');
+
+  var rowWrap = child(settings, 'ic-set-row is-inline');
+  child(rowWrap, 'ic-set-label', 'span', 'Bungkus dalam selector');
+  var wrapSwitch = child(rowWrap, 'ic-switch', 'button');
+  wrapSwitch.type = 'button';
+  wrapSwitch.setAttribute('role', 'switch');
+  wrapSwitch.setAttribute('aria-checked', 'true');
+  wrapSwitch.setAttribute('aria-label', 'Bungkus dalam selector');
+  wrapSwitch.setAttribute('title', 'Sisipkan selector di depan blok CSS yang disalin');
+  child(wrapSwitch, 'ic-switch-knob', 'span');
+  wrapSwitch.addEventListener('click', function (e) {
     e.preventDefault();
     e.stopPropagation();
-    if (!hovered || isUiNode(hovered) || !hovered.isConnected) return;
-    var el = hovered;
-    paint(el);
-    copyText(buildPayload(el, mode));
-    box.classList.add('is-copied');
-    window.clearTimeout(copiedTimer);
-    copiedTimer = window.setTimeout(function () {
-      box.classList.remove('is-copied');
-    }, 420);
+    setWrapSelector(!wrapSelector);
   });
-  var exitBtn = document.createElement('button');
-  exitBtn.type = 'button';
-  exitBtn.textContent = 'Selesai · Esc';
-  exitBtn.addEventListener('click', function (e) {
-    e.preventDefault();
-    e.stopPropagation();
-    deactivate();
-  });
-  panelFoot.appendChild(copyTargetBtn);
-  panelFoot.appendChild(exitBtn);
-  panel.appendChild(panelFoot);
 
   // Peluncur alat mandiri: tidak mengubah mode maupun format salinan.
-  var toolBlock = make('ic-tool');
-  var toolKicker = document.createElement('div');
-  toolKicker.className = 'ic-tool-kicker';
-  toolKicker.textContent = 'Alat mandiri';
-  var colorBtn = document.createElement('button');
+  var colorBtn = child(cardBody, 'ic-tool-btn', 'button');
   colorBtn.type = 'button';
-  colorBtn.className = 'ic-tool-btn';
   colorBtn.setAttribute('aria-keyshortcuts', 'Alt+Shift+C');
   colorBtn.setAttribute('title', 'Buka Detektor Warna (Alt+Shift+C) — berjalan terpisah dari mode salin');
-
-  var swatches = document.createElement('span');
-  swatches.className = 'ic-tool-swatches';
+  var toolLeft = child(colorBtn, 'ic-tool-left');
+  var swatches = child(toolLeft, 'ic-tool-swatches');
   swatches.setAttribute('aria-hidden', 'true');
-  ['#d8380f', '#f0c020', '#2f6f4e', '#2b4c7e'].forEach(function (hex) {
+  ['#c2410c', '#eab308', '#15803d', '#1d4ed8'].forEach(function (hex) {
     var sq = document.createElement('span');
     sq.style.backgroundColor = hex;
     swatches.appendChild(sq);
   });
-  var toolText = document.createElement('span');
-  toolText.className = 'ic-tool-text';
-  var toolName = document.createElement('span');
-  toolName.className = 'ic-tool-name';
-  toolName.textContent = 'Detektor Warna';
-  var toolDesc = document.createElement('span');
-  toolDesc.className = 'ic-tool-desc';
-  toolDesc.textContent = 'Pipet, palet & WCAG';
-  toolText.appendChild(toolName);
-  toolText.appendChild(toolDesc);
-  var toolKey = document.createElement('kbd');
-  toolKey.className = 'ic-tool-key';
-  toolKey.textContent = 'Alt+Shift+C';
-  colorBtn.appendChild(swatches);
-  colorBtn.appendChild(toolText);
-  colorBtn.appendChild(toolKey);
+  var toolText = child(toolLeft, 'ic-tool-text');
+  child(toolText, 'ic-tool-name', 'span', 'Detektor Warna');
+  child(toolText, 'ic-tool-desc', 'span', 'Pipet, palet & WCAG');
+  child(colorBtn, 'ic-tool-key', 'kbd', 'Alt+Shift+C');
   colorBtn.addEventListener('click', function (e) {
     e.preventDefault();
     e.stopPropagation();
     openColorDetector();
   });
-  toolBlock.appendChild(toolKicker);
-  toolBlock.appendChild(colorBtn);
-  panel.appendChild(toolBlock);
+
+  var cardFoot = child(cardBody, 'ic-card-foot');
+  cardFoot.appendChild(svgIcon(16, { fill: 'currentColor' },
+    'M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z'));
+  var rateLink = child(cardFoot, 'ic-card-rate', 'a', 'Beri rating');
+  rateLink.href = '#';
+  rateLink.setAttribute('title', 'Beri rating di Chrome Web Store');
+  child(cardFoot, 'ic-card-gh', 'span', 'GitHub');
 
   var toast = make('ic-toast');
   toast.setAttribute('aria-live', 'polite');
@@ -262,6 +252,30 @@
   host.appendChild(badge);
   host.appendChild(panel);
   host.appendChild(toast);
+
+  // Versi mengikuti manifest. Tautan rating hanya diarahkan ke Chrome Web Store
+  // bila ekstensi memang dipasang dari sana (manifest punya update_url); untuk
+  // ekstensi belum terbit tautan tetap '#' dan tidak menavigasi halaman.
+  (function () {
+    var manifest = null;
+    var id = '';
+    try {
+      manifest = chrome.runtime.getManifest();
+      id = chrome.runtime.id || '';
+    } catch (err) {
+      // Bukan konteks ekstensi (mis. halaman demo).
+    }
+    if (manifest && manifest.version) versionBadge.textContent = 'V' + manifest.version;
+    if (manifest && manifest.update_url && id) {
+      rateLink.href = 'https://chromewebstore.google.com/detail/' + encodeURIComponent(id) + '/reviews';
+      rateLink.target = '_blank';
+      rateLink.rel = 'noopener noreferrer';
+    }
+    rateLink.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (!rateLink.target) e.preventDefault();
+    });
+  })();
 
   /* ============================================================== utilitas */
 
@@ -724,7 +738,7 @@
     function push(name, value) {
       if (value === undefined || value === null || value === '') return;
       if (skip[name]) return;
-      rows.push('  ' + name + ': ' + value + ';');
+      rows.push((wrapSelector ? '  ' : '') + name + ': ' + value + ';');
     }
 
     push('display', s.display);
@@ -765,6 +779,7 @@
     push('grid-template-columns', s.gridTemplateColumns);
     push('grid-template-rows', s.gridTemplateRows);
 
+    if (!wrapSelector) return rows.join('\n');
     return buildSelector(el) + ' {\n' + rows.join('\n') + '\n}';
   }
 
@@ -1378,25 +1393,211 @@
     return !!(cp && typeof cp.isPicking === 'function' && cp.isPicking());
   }
 
-  function syncTargetUI(el, rect) {
-    var valid = !!(active && el && el.nodeType === 1 && el.isConnected && !isUiNode(el));
-    copyTargetBtn.disabled = !valid;
-    target.classList.toggle('has-target', valid);
-    if (!valid) {
-      targetName.textContent = 'Arahkan kursor ke elemen halaman';
-      targetSize.textContent = '—';
-      return;
-    }
-    var r = rect || el.getBoundingClientRect();
-    targetName.textContent = '<' + tagLabel(el) + '>';
-    targetSize.textContent = Math.round(r.width) + ' × ' + Math.round(r.height) + ' px';
-  }
-
   function hideOverlay() {
     hovered = null;
+    pinned = false;
     box.classList.remove('is-visible', 'is-copied');
     tip.classList.remove('is-visible');
-    syncTargetUI(null);
+    syncTipFoot();
+  }
+
+  /* ------------------------------------------------------- kartu hover */
+
+  function shortText(value, max) {
+    var text = String(value === undefined || value === null ? '' : value);
+    return text.length > max ? text.slice(0, max - 1).replace(/\s+$/, '') + '…' : text;
+  }
+
+  /** Dua keluarga pertama saja; daftar font situs bisa puluhan nama. */
+  function shortFamily(value) {
+    var list = String(value || '').split(',');
+    if (list.length <= 2) return list.join(',').trim();
+    return list.slice(0, 2).join(',').replace(/\s+$/, '') + ', …';
+  }
+
+  /** Warna computed style ditampilkan sebagai HEX (atau rgba bila transparan). */
+  function shortColor(value) {
+    var c = parseColor(value);
+    if (!c) return String(value || '');
+    if (c.a >= 1) return ('#' + byteHex(c.r) + byteHex(c.g) + byteHex(c.b)).toLowerCase();
+    return 'rgba(' + c.r + ', ' + c.g + ', ' + c.b + ', ' + c.a + ')';
+  }
+
+  function isTransparent(value) {
+    var c = parseColor(value);
+    return !!c && c.a === 0;
+  }
+
+  function isZeroBox(s, prop) {
+    return parseFloat(s[prop + 'Top']) === 0 && parseFloat(s[prop + 'Right']) === 0 &&
+      parseFloat(s[prop + 'Bottom']) === 0 && parseFloat(s[prop + 'Left']) === 0;
+  }
+
+  function isZeroValue(value) {
+    var parts = String(value || '').trim().split(/\s+/);
+    for (var i = 0; i < parts.length; i++) {
+      if (parseFloat(parts[i]) !== 0) return false;
+    }
+    return true;
+  }
+
+  function tipRow(name, value, swatch) {
+    return { name: name, value: value, swatch: swatch || null };
+  }
+
+  function borderRows(s) {
+    var parts = borderParts(s);
+    var rows = [];
+    var drawn = [];
+    var i;
+    for (i = 0; i < 4; i++) {
+      var style = parts.styles[i];
+      if (parts.widths[i] > 0 && style && style !== 'none' && style !== 'hidden') drawn.push(i);
+    }
+    if (!drawn.length) return rows;
+    if (drawn.length === 4 && isUniform(parts.widths) && isUniform(parts.styles) && isUniform(parts.colors)) {
+      rows.push(tipRow('border', parts.widths[0] + 'px ' + parts.styles[0] + ' ' + shortColor(parts.colors[0])));
+      return rows;
+    }
+    for (i = 0; i < drawn.length; i++) {
+      var k = drawn[i];
+      rows.push(tipRow(
+        'border-' + parts.sides[k].toLowerCase(),
+        parts.widths[k] + 'px ' + parts.styles[k] + ' ' + shortColor(parts.colors[k])
+      ));
+    }
+    return rows;
+  }
+
+  /**
+   * Ringkasan CSS elemen untuk kartu hover: tiga bagian (Tata letak, Tipografi,
+   * Kotak & efek). Properti bawaan (margin 0, border none, dsb.) dilewati agar
+   * kartu tetap ringkas; nilai yang panjang dipotong.
+   */
+  function tipSections(el) {
+    var s = window.getComputedStyle(el);
+    var layout = [];
+    var typo = [];
+    var effects = [];
+    var display = String(s.display || '');
+    var isFlex = display.indexOf('flex') >= 0;
+    var isGrid = display.indexOf('grid') >= 0;
+
+    layout.push(tipRow('display', display));
+    if (s.boxSizing === 'border-box') layout.push(tipRow('box-sizing', s.boxSizing));
+    if (s.position && s.position !== 'static') layout.push(tipRow('position', s.position));
+    if (s.zIndex && s.zIndex !== 'auto') layout.push(tipRow('z-index', s.zIndex));
+    if (!isZeroBox(s, 'padding')) layout.push(tipRow('padding', boxValue(s, 'padding')));
+    if (!isZeroBox(s, 'margin')) layout.push(tipRow('margin', boxValue(s, 'margin')));
+    if (s.gap && s.gap !== 'normal' && !isZeroValue(s.gap)) layout.push(tipRow('gap', s.gap));
+    if (isFlex) {
+      if (s.flexDirection && s.flexDirection !== 'row') layout.push(tipRow('flex-direction', s.flexDirection));
+      if (s.flexWrap && s.flexWrap !== 'nowrap') layout.push(tipRow('flex-wrap', s.flexWrap));
+    }
+    if (isFlex || isGrid) {
+      if (s.justifyContent && s.justifyContent !== 'normal' && s.justifyContent !== 'flex-start') {
+        layout.push(tipRow('justify-content', s.justifyContent));
+      }
+      if (s.alignItems && s.alignItems !== 'normal' && s.alignItems !== 'stretch') {
+        layout.push(tipRow('align-items', s.alignItems));
+      }
+    }
+    if (isGrid) {
+      if (s.gridTemplateColumns && s.gridTemplateColumns !== 'none') {
+        layout.push(tipRow('grid-template-columns', shortText(s.gridTemplateColumns, 56)));
+      }
+      if (s.gridTemplateRows && s.gridTemplateRows !== 'none') {
+        layout.push(tipRow('grid-template-rows', shortText(s.gridTemplateRows, 56)));
+      }
+    }
+
+    typo.push(tipRow('font-family', shortFamily(s.fontFamily)));
+    typo.push(tipRow('font-size', s.fontSize));
+    if (s.fontWeight && String(s.fontWeight) !== '400') typo.push(tipRow('font-weight', s.fontWeight));
+    typo.push(tipRow('line-height', s.lineHeight));
+    if (s.letterSpacing && s.letterSpacing !== 'normal' && !isZeroValue(s.letterSpacing)) {
+      typo.push(tipRow('letter-spacing', s.letterSpacing));
+    }
+    if (s.textAlign && s.textAlign !== 'start') typo.push(tipRow('text-align', s.textAlign));
+    if (s.textTransform && s.textTransform !== 'none') typo.push(tipRow('text-transform', s.textTransform));
+    typo.push(tipRow('color', shortColor(s.color), s.color));
+
+    if (!isTransparent(s.backgroundColor)) {
+      effects.push(tipRow('background-color', shortColor(s.backgroundColor), s.backgroundColor));
+    }
+    if (s.backgroundImage && s.backgroundImage !== 'none') {
+      effects.push(tipRow('background-image', shortText(s.backgroundImage, 48)));
+    }
+    effects = effects.concat(borderRows(s));
+    if (s.borderRadius && !isZeroValue(s.borderRadius)) effects.push(tipRow('border-radius', s.borderRadius));
+    if (s.boxShadow && s.boxShadow !== 'none') effects.push(tipRow('box-shadow', shortText(s.boxShadow, 48)));
+    if (s.opacity && String(s.opacity) !== '1') effects.push(tipRow('opacity', s.opacity));
+
+    return [
+      { label: 'TATA LETAK', rows: layout.slice(0, MAX_TIP_ROWS) },
+      { label: 'TIPOGRAFI', rows: typo.slice(0, MAX_TIP_ROWS) },
+      { label: 'KOTAK & EFEK', rows: effects.slice(0, MAX_TIP_ROWS) }
+    ];
+  }
+
+  function renderTip(el, rect) {
+    var sections = tipSections(el);
+    var i;
+    var j;
+    tipTag.textContent = tagLabel(el);
+    tipSize.textContent = Math.round(rect.width) + ' × ' + Math.round(rect.height);
+    tipBody.textContent = '';
+    for (i = 0; i < sections.length; i++) {
+      if (i > 0) child(tipBody, 'ic-tip-sep');
+      child(tipBody, 'ic-tip-label', 'div', sections[i].label);
+      for (j = 0; j < sections[i].rows.length; j++) {
+        var item = sections[i].rows[j];
+        var line = child(tipBody, 'ic-tip-row');
+        child(line, 'ic-tip-name', 'span', item.name);
+        var value = child(line, 'ic-tip-value', 'span');
+        if (item.swatch) {
+          var swatch = child(value, 'ic-tip-swatch', 'span');
+          swatch.style.backgroundColor = item.swatch;
+        }
+        value.appendChild(document.createTextNode(item.value));
+      }
+    }
+  }
+
+  /**
+   * Kartu diletakkan di atas elemen, lalu di bawahnya bila ruang di atas
+   * tidak cukup. Bila elemen lebih besar dari ruang yang tersisa, kartu
+   * diletakkan di dekat kursor. Hasil akhirnya dijepit di dalam viewport.
+   */
+  function placeTip(rect) {
+    var vw = window.innerWidth;
+    var vh = window.innerHeight;
+    var tw = tip.offsetWidth;
+    var th = tip.offsetHeight;
+    var gap = 8;
+    var left = rect.left;
+    var top;
+    if (pointer && tw > 0 && rect.width > tw) {
+      // Elemen lebar: pusatkan kartu pada kursor, tetap di dalam lebar elemen.
+      left = Math.min(Math.max(pointer.x - tw / 2, rect.left), rect.right - tw);
+    }
+    if (rect.top - th - gap >= gap) {
+      top = rect.top - th - gap;
+    } else if (rect.bottom + gap + th <= vh - gap) {
+      top = rect.bottom + gap;
+    } else if (pointer) {
+      left = pointer.x + 18;
+      top = pointer.y + 18;
+      if (left + tw > vw - gap) left = pointer.x - tw - 18;
+      if (top + th > vh - gap) top = pointer.y - th - 18;
+    } else {
+      top = rect.bottom + gap;
+    }
+    if (left + tw > vw - gap) left = vw - tw - gap;
+    if (left < gap) left = gap;
+    if (top + th > vh - gap) top = vh - th - gap;
+    if (top < gap) top = gap;
+    tip.style.transform = 'translate(' + Math.round(left) + 'px,' + Math.round(top) + 'px)';
   }
 
   function paint(el) {
@@ -1407,7 +1608,6 @@
 
     hovered = el;
     var rect = el.getBoundingClientRect();
-    var vw = window.innerWidth;
 
     // Posisi: top/left 0 (content.css) + transform, agar tidak memicu layout.
     // Ukuran: inline style; content.css sengaja TIDAK mendeklarasikan
@@ -1418,57 +1618,87 @@
     box.style.height = Math.round(rect.height) + 'px';
     box.classList.add('is-visible');
 
-    tipTag.textContent = '<' + tagLabel(el) + '>';
-    tipSize.textContent = Math.round(rect.width) + ' x ' + Math.round(rect.height) + ' px';
-    tipMode.textContent = modeInfo(mode).badge;
+    // Selama panel utama terbuka, cukup kotak sorotan; kartu hover
+    // disembunyikan supaya tidak menumpuk di atas panel.
+    if (panelOpen) {
+      tip.classList.remove('is-visible');
+      return;
+    }
+    renderTip(el, rect);
     tip.classList.add('is-visible');
-    syncTargetUI(el, rect);
-
-    var tw = tip.offsetWidth;
-    var th = tip.offsetHeight;
-    var left = rect.left;
-    var top = rect.top - th - 8;
-    if (top < 8) top = rect.bottom + 8;
-    if (left + tw > vw - 8) left = vw - tw - 8;
-    if (left < 8) left = 8;
-    tip.style.transform = 'translate(' + Math.round(left) + 'px,' + Math.round(top) + 'px)';
+    placeTip(rect);
   }
 
   /* ============================================================= panel */
 
-  function twoDigit(n) {
-    return n < 10 ? '0' + n : String(n);
+  function syncTipFoot() {
+    var parts = ['Klik: salin ' + modeInfo(mode).label];
+    parts.push(mode === 'tailwind' ? 'C: CSS' : 'T: Tailwind');
+    parts.push(pinned ? 'P: lepas sematan' : 'P: sematkan');
+    parts.push('Esc: berhenti');
+    tipFoot.textContent = parts.join(' · ');
   }
 
   function syncModeUI() {
     var info = modeInfo(mode);
     badgeMode.textContent = info.badge;
-    badge.setAttribute('title', 'Mode ' + info.label + ' (' + info.badge + ') — klik untuk lembar salinan');
+    badge.setAttribute('title', 'Mode ' + info.label + ' (' + info.badge + ') — klik untuk membuka panel');
     for (var i = 0; i < modeButtons.length; i++) {
       var on = modeButtons[i].getAttribute('data-mode') === mode;
       if (on) {
         modeButtons[i].classList.add('is-active');
-        headHint.textContent = twoDigit(i + 1) + ' / ' + twoDigit(MODES.length);
       } else {
         modeButtons[i].classList.remove('is-active');
       }
       modeButtons[i].setAttribute('aria-checked', on ? 'true' : 'false');
       modeButtons[i].tabIndex = on ? 0 : -1;
     }
-    tipMode.textContent = info.badge;
+    syncTipFoot();
+  }
+
+  function syncPanelUI() {
+    startBtn.classList.toggle('is-running', active);
+    startLabel.textContent = active ? 'Hentikan periksa' : 'Mulai periksa';
+  }
+
+  function setWrapSelector(value) {
+    wrapSelector = !!value;
+    wrapSwitch.setAttribute('aria-checked', wrapSelector ? 'true' : 'false');
   }
 
   function openPanel() {
     panelOpen = true;
     panel.classList.add('is-visible');
     badge.setAttribute('aria-expanded', 'true');
-    syncTargetUI(hovered);
+    tip.classList.remove('is-visible');
+    notifyState();
   }
 
   function closePanel() {
+    if (!panelOpen) return;
     panelOpen = false;
     panel.classList.remove('is-visible');
     badge.setAttribute('aria-expanded', 'false');
+    notifyState();
+  }
+
+  function togglePanel() {
+    if (!panelOpen) {
+      openPanel();
+      return;
+    }
+    closePanel();
+    // Panel yang baru ditutup saat mode menyala: tampilkan lagi kartu hover
+    // untuk elemen yang terakhir disorot.
+    if (active && hovered && hovered.isConnected && !colorPicking()) paint(hovered);
+  }
+
+  /** P: sematkan kartu pada elemen yang sedang disorot (atau lepas sematan). */
+  function togglePin() {
+    if (!hovered) return;
+    pinned = !pinned;
+    syncTipFoot();
+    showToast(pinned ? 'Kartu disematkan' : 'Sematan dilepas');
   }
 
   function openColorDetector() {
@@ -1500,9 +1730,12 @@
   function notifyState() {
     notify();
     try {
-      chrome.runtime.sendMessage({ type: 'IC_STATE', active: active, mode: mode }, function () {
-        void chrome.runtime.lastError;
-      });
+      chrome.runtime.sendMessage(
+        { type: 'IC_STATE', active: active, mode: mode, panel: panelOpen },
+        function () {
+          void chrome.runtime.lastError;
+        }
+      );
     } catch (err) {
       // Berjalan di luar konteks ekstensi (mis. saat dipakai langsung di halaman).
     }
@@ -1519,9 +1752,12 @@
     showToast('Mode salinan: ' + modeInfo(mode).label);
     notify();
     try {
-      chrome.runtime.sendMessage({ type: 'IC_MODE', mode: mode }, function () {
-        void chrome.runtime.lastError;
-      });
+      chrome.runtime.sendMessage(
+        { type: 'IC_MODE', active: active, mode: mode, panel: panelOpen },
+        function () {
+          void chrome.runtime.lastError;
+        }
+      );
     } catch (err) { /* bukan konteks ekstensi */ }
   }
 
@@ -1531,23 +1767,26 @@
     if (active) return;
     active = true;
     hovered = null;
+    pinned = false;
     document.documentElement.classList.add('ic-on');
     box.classList.remove('is-copied');
     badge.classList.add('is-visible');
     syncModeUI();
-    syncTargetUI(null);
+    syncPanelUI();
     notifyState();
   }
 
+  // Menghentikan mode inspeksi. Panel tidak ikut ditutup: tombol utama di
+  // dalam panel ("Hentikan periksa") memang dipakai untuk berhenti.
   function deactivate() {
     if (!active) return;
     active = false;
     hideOverlay();
-    closePanel();
     document.documentElement.classList.remove('ic-on');
     badge.classList.remove('is-visible');
     toast.classList.remove('is-visible');
     window.clearTimeout(copiedTimer);
+    syncPanelUI();
     notifyState();
   }
 
@@ -1560,15 +1799,20 @@
 
   function onPointerMove(e) {
     if (!active) return;
+    if (typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+      pointer = { x: e.clientX, y: e.clientY };
+    }
     if (colorPicking()) {
       // Detektor Warna sedang memilih elemen/titik: lepas sorotan mode salin
-      // supaya kotak dan tooltip tidak ikut tertangkap saat piksel dibaca.
+      // supaya kotak dan kartu hover tidak ikut tertangkap saat piksel dibaca.
       if (hovered) hideOverlay();
       return;
     }
+    // Kartu yang disematkan tetap menunjuk elemennya walau kursor berpindah.
+    if (pinned) return;
     if (e.target === hovered) return;
     if (isUiNode(e.target)) {
-      // Jangan hapus target terakhir hanya karena kursor masuk ke lembar panel.
+      // Jangan hapus target terakhir hanya karena kursor masuk ke panel.
       box.classList.remove('is-visible');
       tip.classList.remove('is-visible');
       return;
@@ -1612,14 +1856,22 @@
     if (e.altKey && e.shiftKey && (e.code === 'KeyI' || e.key === 'I' || e.key === 'i')) {
       e.preventDefault();
       e.stopPropagation();
-      toggle();
+      togglePanel();
       return;
     }
 
     // Alt+Shift+C dimiliki Detektor Warna / perintah ekstensi.
     if (e.altKey && e.shiftKey && (e.code === 'KeyC' || e.key === 'C' || e.key === 'c')) return;
 
-    if (!active) return;
+    if (!active) {
+      // Mode mati: Escape hanya menutup panel yang terbuka.
+      if (e.key === 'Escape' && panelOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        closePanel();
+      }
+      return;
+    }
 
     if (e.key === 'Escape') {
       if (colorPicking()) return;
@@ -1634,11 +1886,25 @@
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     if (colorPicking()) return;
     if (isEditableTarget(e.target)) return;
-    if (e.key >= '1' && e.key <= '5') {
+
+    var key = typeof e.key === 'string' && e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (key >= '1' && key <= '5') {
       e.preventDefault();
       e.stopPropagation();
-      setMode(MODES[Number(e.key) - 1].id);
-      if (hovered) paint(hovered);
+      setMode(MODES[Number(key) - 1].id);
+      return;
+    }
+    // Pintasan yang disebut di kaki kartu hover.
+    if (key === 't' || key === 'c') {
+      e.preventDefault();
+      e.stopPropagation();
+      setMode(key === 't' ? 'tailwind' : 'css');
+      return;
+    }
+    if (key === 'p') {
+      e.preventDefault();
+      e.stopPropagation();
+      togglePin();
     }
   }
 
@@ -1663,15 +1929,14 @@
     e.preventDefault();
     e.stopPropagation();
     if (e.stopImmediatePropagation) e.stopImmediatePropagation();
-    if (panelOpen) closePanel();
-    else openPanel();
+    togglePanel();
   }
 
   function onBadgeKeyDown(e) {
     if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown') {
       onBadgeClick(e);
       if (panelOpen) {
-        var current = panel.querySelector('.ic-mode.is-active');
+        var current = panel.querySelector('.ic-seg-btn.is-active');
         if (current) current.focus();
       }
     }
@@ -1695,7 +1960,6 @@
     var id = modeButtons[next].getAttribute('data-mode');
     setMode(id);
     modeButtons[next].focus();
-    if (hovered) paint(hovered);
   }
 
   document.addEventListener('pointermove', onPointerMove, true);
@@ -1716,13 +1980,14 @@
     chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       if (!msg) return;
       if (msg.type === 'IC_TOGGLE') {
-        if (msg.active) activate();
-        else deactivate();
-        sendResponse({ ok: true, active: active, mode: mode });
+        // Ikon toolbar / Alt+Shift+I membuka atau menutup panel.
+        if (msg.open) openPanel();
+        else closePanel();
+        sendResponse({ ok: true, active: active, mode: mode, panel: panelOpen });
         return;
       }
       if (msg.type === 'IC_QUERY') {
-        sendResponse({ ok: true, active: active, mode: mode });
+        sendResponse({ ok: true, active: active, mode: mode, panel: panelOpen });
       }
     });
   } catch (err) {
@@ -1730,6 +1995,7 @@
   }
 
   syncModeUI();
+  syncPanelUI();
 
   /* ============================================================ test hook */
   // Hanya dipasang bila harness uji menyetel window.__IC_TEST__ lebih dulu.
@@ -1748,12 +2014,20 @@
       borderColorLines: borderColorLines,
       identityBlock: identityBlock,
       tailwindClasses: tailwindClasses,
+      cssRule: cssRule,
+      tipSections: tipSections,
+      setWrapSelector: setWrapSelector,
+      getWrapSelector: function () { return wrapSelector; },
       paint: paint,
       fallbackCopy: fallbackCopy,
       openPanel: openPanel,
       closePanel: closePanel,
-      openColorDetector: openColorDetector,
+      togglePanel: togglePanel,
+      togglePin: togglePin,
       isPanelOpen: function () { return panelOpen; },
+      isPinned: function () { return pinned; },
+      isActive: function () { return active; },
+      openColorDetector: openColorDetector,
       colorPicking: colorPicking
     };
   }
@@ -1768,6 +2042,8 @@
     toggle: toggle,
     activate: activate,
     deactivate: deactivate,
+    togglePanel: togglePanel,
+    isPanelOpen: function () { return panelOpen; },
     buildPayload: buildPayload,
     openColorDetector: openColorDetector,
     // Dipanggil Detektor Warna saat mulai memilih agar sorotan mode salin

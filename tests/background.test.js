@@ -102,3 +102,44 @@ test('pintasan keyboard di-debounce agar tombol yang ditahan tidak memicu berula
   await flush();
   assert.equal(count('IC_COLOR_TOGGLE'), 1);
 });
+
+test('ikon toolbar dan Alt+Shift+I membuka/menutup panel utama', async () => {
+  const bg = loadBackground();
+  const tab = { id: 5, url: 'https://example.test/halaman' };
+
+  bg.listeners.action(tab);
+  await flush();
+  const toggles = () => JSON.parse(JSON.stringify(bg.calls.sendMessage.filter((m) => m.type === 'IC_TOGGLE')));
+  assert.deepEqual(toggles(), [{ type: 'IC_TOGGLE', open: true }]);
+  // Panel terbuka tanpa mode salin: badge netral "IC".
+  assert.ok(bg.calls.badge.some((c) => c[0] === 'teks' && c[1].text === 'IC'));
+
+  bg.clock.advance(301);
+  bg.listeners.command('toggle-inspect', tab);
+  await flush();
+  assert.deepEqual(toggles(), [
+    { type: 'IC_TOGGLE', open: true },
+    { type: 'IC_TOGGLE', open: true }
+  ]);
+});
+
+test('laporan IC_STATE dan IC_MODE mengecat badge sesuai status', async () => {
+  const bg = loadBackground();
+  const sender = { id: 'uji-ekstensi', tab: TAB };
+  const texts = () => bg.calls.badge.filter((c) => c[0] === 'teks').map((c) => c[1].text);
+
+  bg.listeners.message({ type: 'IC_STATE', active: false, mode: 'lengkap', panel: true }, sender, () => {});
+  await flush();
+  assert.deepEqual(texts(), ['IC']);
+
+  bg.calls.badge.length = 0;
+  bg.listeners.message({ type: 'IC_MODE', active: true, mode: 'tailwind', panel: false }, sender, () => {});
+  await flush();
+  assert.deepEqual(texts(), ['TW']);
+
+  // Mode mati: laporan mode tidak boleh mengecat badge mode.
+  bg.calls.badge.length = 0;
+  bg.listeners.message({ type: 'IC_MODE', active: false, mode: 'css', panel: true }, sender, () => {});
+  await flush();
+  assert.deepEqual(texts(), ['IC']);
+});
