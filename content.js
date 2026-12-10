@@ -3,6 +3,7 @@
  * Mode inspeksi klik-untuk-menyalin:
  *   1. Panel   -> kartu INSPEKSI TOOLS (ikon toolbar / Alt+Shift+I, atau badge):
  *                 format salinan, toggle "Bungkus dalam selector", Detektor Warna.
+ *                 Kepala kartu bisa diseret untuk memindahkan panel.
  *   2. Mulai   -> tombol "Mulai periksa" menyalakan mode inspeksi dan menutup
  *                 kartu otomatis.
  *   3. Hover   -> kotak sorotan + kartu ringkasan CSS elemen (Tata letak,
@@ -54,6 +55,10 @@
   var pinned = false;
   // "Bungkus dalam selector": blok CSS yang disalin diawali selector elemen.
   var wrapSelector = true;
+  // Posisi panel setelah diseret (null = masih di kanan atas bawaan CSS).
+  var panelPosition = null;
+  // Sesi seret yang sedang berjalan: { id, dx, dy, width, height }.
+  var drag = null;
   // Posisi kursor terakhir (clientX/clientY) untuk menaruh kartu di dekat
   // kursor bila elemen yang disorot terlalu besar untuk diberi kartu di atas/bawah.
   var pointer = null;
@@ -128,6 +133,7 @@
   panel.setAttribute('aria-label', 'Panel Inspeksi Tools');
 
   var cardHead = child(panel, 'ic-card-head');
+  cardHead.setAttribute('title', 'Seret untuk memindahkan panel');
   var brand = child(cardHead, 'ic-card-brand');
   var logo = child(brand, 'ic-card-logo');
   logo.appendChild(svgIcon(20, { fill: '#e3e3e3' },
@@ -1671,6 +1677,7 @@
     panel.classList.add('is-visible');
     badge.setAttribute('aria-expanded', 'true');
     tip.classList.remove('is-visible');
+    reclampPanel();
     notifyState();
   }
 
@@ -1691,6 +1698,85 @@
     // Panel yang baru ditutup saat mode menyala: tampilkan lagi kartu hover
     // untuk elemen yang terakhir disorot.
     if (active && hovered && hovered.isConnected && !colorPicking()) paint(hovered);
+  }
+
+  /* ------------------------------------------------- panel bisa diseret */
+
+  /** Jepit posisi agar seluruh panel tetap berada di dalam viewport. */
+  function clampPanelPosition(pos) {
+    var gap = 8;
+    var maxLeft = Math.max(gap, window.innerWidth - pos.width - gap);
+    var maxTop = Math.max(gap, window.innerHeight - pos.height - gap);
+    return {
+      left: Math.round(Math.min(Math.max(pos.left, gap), maxLeft)),
+      top: Math.round(Math.min(Math.max(pos.top, gap), maxTop)),
+      width: pos.width,
+      height: pos.height
+    };
+  }
+
+  function applyPanelPosition(pos) {
+    // content.css memasang top/right bawaan dengan !important, jadi posisi
+    // hasil seret ditulis sebagai inline style ber-!important.
+    panel.style.setProperty('left', pos.left + 'px', 'important');
+    panel.style.setProperty('top', pos.top + 'px', 'important');
+    panel.style.setProperty('right', 'auto', 'important');
+    panelPosition = { left: pos.left, top: pos.top };
+  }
+
+  /** Jaga panel tetap di dalam viewport setelah ukuran jendela berubah. */
+  function reclampPanel() {
+    if (!panelPosition || !panelOpen) return;
+    var rect = panel.getBoundingClientRect();
+    applyPanelPosition(clampPanelPosition({
+      left: panelPosition.left,
+      top: panelPosition.top,
+      width: rect.width,
+      height: rect.height
+    }));
+  }
+
+  // Seret dimulai dari kepala kartu. Pointer capture membuat pointermove tetap
+  // terkirim ke kepala kartu walau kursor sudah keluar dari panel.
+  function onHeadPointerDown(e) {
+    if (e.button !== undefined && e.button !== 0) return;
+    if (e.target && e.target.closest && e.target.closest('button, a, input, select, textarea')) return;
+    var rect = panel.getBoundingClientRect();
+    drag = {
+      id: e.pointerId,
+      dx: e.clientX - rect.left,
+      dy: e.clientY - rect.top,
+      width: rect.width,
+      height: rect.height
+    };
+    panel.classList.add('is-dragging');
+    if (cardHead.setPointerCapture && e.pointerId !== undefined) {
+      try {
+        cardHead.setPointerCapture(e.pointerId);
+      } catch (err) { /* pointer sudah dilepas */ }
+    }
+    e.preventDefault();
+  }
+
+  function onHeadPointerMove(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    applyPanelPosition(clampPanelPosition({
+      left: e.clientX - drag.dx,
+      top: e.clientY - drag.dy,
+      width: drag.width,
+      height: drag.height
+    }));
+  }
+
+  function onHeadPointerUp(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    drag = null;
+    panel.classList.remove('is-dragging');
+    if (cardHead.releasePointerCapture && e.pointerId !== undefined) {
+      try {
+        cardHead.releasePointerCapture(e.pointerId);
+      } catch (err) { /* sudah dilepas */ }
+    }
   }
 
   /** P: sematkan kartu pada elemen yang sedang disorot (atau lepas sematan). */
@@ -1923,6 +2009,7 @@
       if (!hovered.isConnected || colorPicking()) hideOverlay();
       else paint(hovered);
     }
+    reclampPanel();
   }
 
   function onBadgeClick(e) {
@@ -1971,6 +2058,11 @@
   document.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('scroll', onReposition, true);
   window.addEventListener('resize', onReposition, true);
+  cardHead.addEventListener('pointerdown', onHeadPointerDown);
+  cardHead.addEventListener('pointermove', onHeadPointerMove);
+  cardHead.addEventListener('pointerup', onHeadPointerUp);
+  cardHead.addEventListener('pointercancel', onHeadPointerUp);
+  cardHead.addEventListener('lostpointercapture', onHeadPointerUp);
   badge.addEventListener('click', onBadgeClick);
   badge.addEventListener('keydown', onBadgeKeyDown);
   modeList.addEventListener('keydown', onModeListKeyDown);
@@ -2026,6 +2118,7 @@
       togglePin: togglePin,
       isPanelOpen: function () { return panelOpen; },
       isPinned: function () { return pinned; },
+      getPanelPosition: function () { return panelPosition; },
       isActive: function () { return active; },
       openColorDetector: openColorDetector,
       colorPicking: colorPicking

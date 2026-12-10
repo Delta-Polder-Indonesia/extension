@@ -509,3 +509,86 @@ test('pesan IC_TOGGLE membuka panel dan IC_QUERY melaporkan status panel', () =>
   assert.deepEqual(send({ type: 'IC_TOGGLE', open: false }), { ok: true, active: false, mode: 'lengkap', panel: false });
   assert.equal(hooks.isPanelOpen(), false);
 });
+
+/* ------------------------------------------------------ panel diseret */
+
+test('panel dapat diseret dari kepala kartu dan dijepit di dalam viewport', () => {
+  const { document, hooks } = loadContent();
+  const panel = document.querySelector('.ic-panel');
+  const head = document.querySelector('.ic-card-head');
+  panel.rect = { left: 821, top: 50, width: 445, height: 500 };
+  const fire = (type, x, y, extra) => {
+    const ev = makeEvent(type, Object.assign(
+      { clientX: x, clientY: y, button: 0, pointerId: 1, target: head },
+      extra || {}
+    ));
+    for (const entry of head.listeners[type] || []) entry.fn(ev);
+    return ev;
+  };
+
+  hooks.openPanel();
+  assert.equal(hooks.getPanelPosition(), null);
+
+  // Klik kanan tidak memulai seret.
+  fire('pointerdown', 900, 70, { button: 2 });
+  assert.ok(!panel.classList.contains('is-dragging'));
+
+  // Kursor di (900, 70): panel menjaga offset (79, 20) terhadap kursor.
+  const down = fire('pointerdown', 900, 70);
+  assert.ok(panel.classList.contains('is-dragging'));
+  assert.equal(down.defaultPrevented, true);
+  fire('pointermove', 300, 200);
+  assert.equal(panel.style.left, '221px');
+  assert.equal(panel.style.top, '180px');
+  assert.equal(panel.style.right, 'auto');
+  assert.deepEqual(plain(hooks.getPanelPosition()), { left: 221, top: 180 });
+
+  // Melewati tepi kanan/bawah viewport: dijepit.
+  fire('pointermove', 5000, 5000);
+  assert.equal(panel.style.left, String(1280 - 445 - 8) + 'px');
+  assert.equal(panel.style.top, String(800 - 500 - 8) + 'px');
+  // Melewati tepi kiri/atas: dijepit.
+  fire('pointermove', -1000, -1000);
+  assert.equal(panel.style.left, '8px');
+  assert.equal(panel.style.top, '8px');
+
+  fire('pointerup', -1000, -1000);
+  assert.ok(!panel.classList.contains('is-dragging'));
+
+  // Setelah dilepas, gerakan kursor tidak lagi memindahkan panel.
+  fire('pointermove', 600, 400);
+  assert.equal(panel.style.left, '8px');
+  assert.equal(panel.style.top, '8px');
+});
+
+test('posisi panel diingat saat ditutup dan dijepit ulang saat jendela mengecil', () => {
+  const { document, hooks, window } = loadContent();
+  const panel = document.querySelector('.ic-panel');
+  const head = document.querySelector('.ic-card-head');
+  panel.rect = { left: 100, top: 60, width: 445, height: 500 };
+  const fire = (type, x, y) => {
+    const ev = makeEvent(type, { clientX: x, clientY: y, button: 0, pointerId: 1, target: head });
+    for (const entry of head.listeners[type] || []) entry.fn(ev);
+  };
+
+  hooks.openPanel();
+  fire('pointerdown', 150, 80);
+  fire('pointermove', 650, 480);
+  fire('pointerup', 650, 480);
+  // top 460 dijepit ke 292 karena panel setinggi 500 px di viewport 800 px.
+  assert.deepEqual(plain(hooks.getPanelPosition()), { left: 600, top: 292 });
+
+  // Ditutup lalu dibuka lagi: posisi terakhir dipakai.
+  hooks.closePanel();
+  hooks.openPanel();
+  assert.equal(panel.style.left, '600px');
+  assert.equal(panel.style.top, '292px');
+
+  // Jendela menyempit: posisi dijepit ulang saat panel dibuka.
+  window.innerWidth = 500;
+  window.innerHeight = 400;
+  hooks.closePanel();
+  hooks.openPanel();
+  assert.equal(panel.style.left, String(500 - 445 - 8) + 'px');
+  assert.equal(panel.style.top, '8px');
+});
