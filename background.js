@@ -190,6 +190,20 @@ async function captureColor(tab) {
   if (!tab || !isReadableUrl(tab.url)) {
     return { ok: false, error: 'Halaman ini tidak mendukung tangkapan piksel' };
   }
+  // captureVisibleTab selalu menangkap tab yang sedang aktif di jendela itu.
+  // Bila tab pengirim bukan tab aktif, hasil tangkapan berisi halaman lain dan
+  // akan dikirim ke content script ini — tolak. Status dibaca ulang tepat
+  // sebelum menangkap karena sender.tab adalah snapshot saat pesan dikirim.
+  let active = false;
+  try {
+    const current = await chrome.tabs.get(tab.id);
+    active = !!current.active;
+  } catch (err) {
+    return { ok: false, error: 'Tab sudah tidak tersedia' };
+  }
+  if (!active) {
+    return { ok: false, error: 'Tab ini tidak lagi aktif — ulangi pemilihan piksel' };
+  }
   try {
     const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
     if (typeof dataUrl !== 'string' || dataUrl.indexOf('data:image/png') !== 0) {
@@ -203,7 +217,17 @@ async function captureColor(tab) {
 }
 
 // Pintasan keyboard global (terdaftar di manifest -> commands).
+// Tombol yang ditahan dapat memicu command berulang-ulang; pantulan dalam
+// jeda singkat diabaikan agar panel tidak buka-tutup berkali-kali.
+const COMMAND_DEBOUNCE_MS = 300;
+const lastCommandAt = Object.create(null);
+
 chrome.commands.onCommand.addListener((command, tab) => {
+  const now = Date.now();
+  const last = lastCommandAt[command];
+  if (typeof last === 'number' && now - last < COMMAND_DEBOUNCE_MS) return;
+  lastCommandAt[command] = now;
+
   if (command === 'toggle-inspect') {
     toggle(tab && tab.id, tab && tab.url);
   } else if (command === 'toggle-color-panel') {

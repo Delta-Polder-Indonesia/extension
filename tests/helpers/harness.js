@@ -1,0 +1,900 @@
+'use strict';
+
+/**
+ * Harness uji: memuat berkas ekstensi di Node (vm) dengan stub DOM kecil.
+ * Tanpa dependensi — jalankan dengan `node --test` (atau `npm test`).
+ *
+ * Stub ini sengaja hanya implementing bagian DOM yang dipakai berkas ekstensi:
+ * cukup untuk menguji fungsi murni (parser warna, trackCount, ekspor CSS,
+ * pemetaan piksel) tanpa browser.
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const ROOT = path.resolve(__dirname, '..', '..');
+const HTML_NS = 'http://www.w3.org/1999/xhtml';
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/* ------------------------------------------------------------- selector */
+
+// Selector majemuk yang didukung: tag, #id, .class, :nth-of-type(n), [attr],
+// [attr="nilai"]. Rantai hanya memakai combinator anak ('>').
+function parseCompound(text) {
+  const s = String(text).trim();
+  if (!s) return null;
+  const out = { tag: null, id: null, classes: [], nth: null, attrs: [] };
+  let i = 0;
+  const tm = /^(?:[A-Za-z][\w-]*|\*)/.exec(s);
+  if (tm) {
+    out.tag = tm[0];
+    i = tm[0].length;
+  }
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '#' || ch === '.') {
+      const m = /^[\w-]+/.exec(s.slice(i + 1));
+      if (!m) return null;
+      if (ch === '#') out.id = m[0];
+      else out.classes.push(m[0]);
+      i += 1 + m[0].length;
+    } else if (ch === ':') {
+      const m = /^:nth-of-type\((\d+)\)/.exec(s.slice(i));
+      if (!m) return null;
+      out.nth = Number(m[1]);
+      i += m[0].length;
+    } else if (ch === '[') {
+      const m = /^\[\s*([\w-]+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]+))\s*)?\]/.exec(s.slice(i));
+      if (!m) return null;
+      const value = m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : m[5];
+      out.attrs.push({ name: m[1], op: m[2] || null, value: value === undefined ? null : value });
+      i += m[0].length;
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+function matchCompound(el, c) {
+  if (!el || el.nodeType !== 1 || !c) return false;
+  if (c.tag && c.tag !== '*') {
+    // Di dokumen HTML, nama tag HTML tidak peka huruf; elemen non-HTML
+    // (SVG/MathML) peka huruf, sama seperti mesin selector browser.
+    if (el.namespaceURI === HTML_NS) {
+      if (el.localName !== c.tag.toLowerCase()) return false;
+    } else if (el.localName !== c.tag) {
+      return false;
+    }
+  }
+  if (c.id !== null && el.id !== c.id) return false;
+  for (const cls of c.classes) {
+    if (!el.classList.contains(cls)) return false;
+  }
+  if (c.nth !== null) {
+    const parent = el.parentElement;
+    const sibs = parent ? parent.children.filter((x) => x.tagName === el.tagName) : [el];
+    if (sibs.indexOf(el) + 1 !== c.nth) return false;
+  }
+  for (const a of c.attrs) {
+    if (!el.hasAttribute(a.name)) return false;
+    if (a.op === '=' && el.getAttribute(a.name) !== a.value) return false;
+  }
+  return true;
+}
+
+function matchChain(el, chain) {
+  let node = el;
+  for (let i = chain.length - 1; i >= 0; i--) {
+    if (!matchCompound(node, chain[i])) return false;
+    if (i > 0) node = node.parentElement;
+  }
+  return true;
+}
+
+function parseSelector(selector) {
+  return String(selector)
+    .split(',')
+    .map((part) => part.split('>').map(parseCompound))
+    .filter((chain) => chain.length > 0 && chain.every(Boolean));
+}
+
+function matches(el, selector) {
+  return parseSelector(selector).some((chain) => matchChain(el, chain));
+}
+
+function descendants(root, out) {
+  const list = out || [];
+  for (const child of root.children) {
+    list.push(child);
+    descendants(child, list);
+  }
+  return list;
+}
+
+function queryAll(root, selector) {
+  const chains = parseSelector(selector);
+  if (!chains.length) return [];
+  return descendants(root).filter((el) => chains.some((chain) => matchChain(el, chain)));
+}
+
+function closest(el, selector) {
+  const chains = parseSelector(selector).filter((chain) => chain.length === 1);
+  let node = el;
+  while (node && node.nodeType === 1) {
+    if (chains.some((chain) => matchCompound(node, chain[0]))) return node;
+    node = node.parentElement;
+  }
+  return null;
+}
+
+/* ----------------------------------------------------------------- node */
+
+function makeClassList() {
+  const list = [];
+  const api = {
+    add(...names) {
+      for (const n of names) if (!list.includes(n)) list.push(n);
+      sync();
+    },
+    remove(...names) {
+      for (const n of names) {
+        const i = list.indexOf(n);
+        if (i >= 0) list.splice(i, 1);
+      }
+      sync();
+    },
+    toggle(name, force) {
+      const has = list.includes(name);
+      const on = force === undefined ? !has : !!force;
+      if (on && !has) list.push(name);
+      if (!on && has) list.splice(list.indexOf(name), 1);
+      sync();
+      return on;
+    },
+    contains(name) {
+      return list.includes(name);
+    },
+    item(index) {
+      return list[index] === undefined ? null : list[index];
+    },
+    reset(value) {
+      list.length = 0;
+      for (const n of String(value || '').split(/\s+/)) if (n && !list.includes(n)) list.push(n);
+      sync();
+    },
+    get length() {
+      return list.length;
+    },
+    [Symbol.iterator]() {
+      return list[Symbol.iterator]();
+    }
+  };
+  function sync() {
+    for (let i = 0; i < list.length; i++) api[i] = list[i];
+    for (let i = list.length; api[i] !== undefined; i++) delete api[i];
+  }
+  return api;
+}
+
+class StubElement {
+  constructor(doc, tagName, namespaceURI) {
+    this.ownerDocument = doc;
+    this.nodeType = 1;
+    this.namespaceURI = namespaceURI || HTML_NS;
+    // HTML: tagName huruf besar, localName huruf kecil. SVG: keduanya
+    // mempertahankan huruf seperti saat dibuat (linearGradient, clipPath).
+    this.localName = this.namespaceURI === HTML_NS ? String(tagName).toLowerCase() : String(tagName);
+    this.tagName = this.namespaceURI === HTML_NS ? String(tagName).toUpperCase() : String(tagName);
+    this.attributes = new Map();
+    this.classList = makeClassList();
+    this.children = [];
+    this.childNodes = [];
+    this.parentElement = null;
+    this.listeners = Object.create(null);
+    this.style = {
+      cssText: '',
+      setProperty(name, value) { this[name] = value; },
+      getPropertyValue(name) { return this[name] === undefined ? '' : this[name]; },
+      removeProperty(name) { delete this[name]; }
+    };
+    this.computed = null;
+    this.rect = null;
+    this.offsetWidth = 0;
+    this.offsetHeight = 0;
+    this.hidden = false;
+    this.disabled = false;
+    this.tabIndex = -1;
+    this.type = '';
+    this.title = '';
+    this.value = '';
+    this.text = '';
+    this.tainted = false;
+    this._innerHTML = '';
+  }
+
+  get id() {
+    return this.attributes.has('id') ? this.attributes.get('id') : '';
+  }
+
+  set id(value) {
+    this.attributes.set('id', String(value));
+  }
+
+  get className() {
+    return this.classList.length ? Array.from({ length: this.classList.length }, (_, i) => this.classList[i]).join(' ') : '';
+  }
+
+  set className(value) {
+    this.classList.reset(value);
+  }
+
+  get textContent() {
+    let out = '';
+    for (const node of this.childNodes) {
+      if (node.nodeType === 3) out += node.nodeValue;
+      else if (node.nodeType === 1) out += node.textContent;
+    }
+    return out;
+  }
+
+  set textContent(value) {
+    for (const child of this.childNodes) child.parentElement = null;
+    this.childNodes = [];
+    this.children = [];
+    if (value !== '' && value !== null && value !== undefined) {
+      this.appendChild(this.ownerDocument.createTextNode(String(value)));
+    }
+  }
+
+  get innerHTML() {
+    return this._innerHTML;
+  }
+
+  set innerHTML(value) {
+    // Stub tidak mem-parse HTML: isi dianggap teks mentah.
+    this._innerHTML = String(value);
+    for (const child of this.childNodes) child.parentElement = null;
+    this.childNodes = [];
+    this.children = [];
+  }
+
+  get isConnected() {
+    let node = this;
+    while (node.parentElement) node = node.parentElement;
+    return node === this.ownerDocument.documentElement;
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+    if (name === 'class') this.classList.reset(value);
+  }
+
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+
+  hasAttribute(name) {
+    return this.attributes.has(name);
+  }
+
+  removeAttribute(name) {
+    this.attributes.delete(name);
+    if (name === 'class') this.classList.reset('');
+  }
+
+  appendChild(child) {
+    if (child.parentElement) child.parentElement.removeChild(child);
+    this.childNodes.push(child);
+    if (child.nodeType === 1) this.children.push(child);
+    child.parentElement = this;
+    return child;
+  }
+
+  insertBefore(child, ref) {
+    if (!ref) return this.appendChild(child);
+    const index = this.childNodes.indexOf(ref);
+    if (index < 0) return this.appendChild(child);
+    if (child.parentElement) child.parentElement.removeChild(child);
+    this.childNodes.splice(index, 0, child);
+    if (child.nodeType === 1) this.children.splice(this.children.indexOf(ref), 0, child);
+    child.parentElement = this;
+    return child;
+  }
+
+  removeChild(child) {
+    const index = this.childNodes.indexOf(child);
+    if (index >= 0) this.childNodes.splice(index, 1);
+    const childIndex = this.children.indexOf(child);
+    if (childIndex >= 0) this.children.splice(childIndex, 1);
+    child.parentElement = null;
+    return child;
+  }
+
+  remove() {
+    if (this.parentElement) this.parentElement.removeChild(this);
+  }
+
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  addEventListener(type, fn, options) {
+    const capture = options === true || (options && options.capture === true);
+    (this.listeners[type] || (this.listeners[type] = [])).push({ fn, capture });
+  }
+
+  removeEventListener(type, fn) {
+    const list = this.listeners[type];
+    if (!list) return;
+    const index = list.findIndex((entry) => entry.fn === fn);
+    if (index >= 0) list.splice(index, 1);
+  }
+
+  matches(selector) {
+    return matches(this, selector);
+  }
+
+  closest(selector) {
+    return closest(this, selector);
+  }
+
+  querySelector(selector) {
+    if (this.ownerDocument.genericQueries) {
+      // Mode panel warna: innerHTML tidak di-parse, jadi setiap selector
+      // mengembalikan elemen stub generik (cukup untuk menguji alur UI).
+      this._generic = this._generic || new Map();
+      if (!this._generic.has(selector)) this._generic.set(selector, this.ownerDocument.createElement('div'));
+      return this._generic.get(selector);
+    }
+    const found = queryAll(this, selector);
+    return found.length ? found[0] : null;
+  }
+
+  querySelectorAll(selector) {
+    if (this.ownerDocument.genericQueries) return [];
+    return queryAll(this, selector);
+  }
+
+  getBoundingClientRect() {
+    const r = this.rect || { left: 0, top: 0, width: 0, height: 0 };
+    return {
+      left: r.left,
+      top: r.top,
+      width: r.width,
+      height: r.height,
+      right: r.left + r.width,
+      bottom: r.top + r.height
+    };
+  }
+
+  focus() {
+    this.ownerDocument.activeElement = this;
+  }
+
+  blur() {
+    if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null;
+  }
+
+  select() {
+    this.selected = true;
+  }
+
+  attachShadow(init) {
+    const mode = (init && init.mode) || 'open';
+    this._shadow = {
+      mode,
+      children: [],
+      appendChild(child) {
+        this.children.push(child);
+        child.parentElement = null;
+        return child;
+      },
+      querySelector() {
+        return null;
+      },
+      querySelectorAll() {
+        return [];
+      }
+    };
+    return this._shadow;
+  }
+
+  get shadowRoot() {
+    // Shadow root tertutup tidak diekspos ke halaman (host.shadowRoot === null).
+    return this._shadow && this._shadow.mode === 'open' ? this._shadow : null;
+  }
+}
+
+function makeEvent(type, props) {
+  return Object.assign(
+    {
+      type,
+      target: null,
+      defaultPrevented: false,
+      propagationStopped: false,
+      immediateStopped: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.propagationStopped = true; },
+      stopImmediatePropagation() {
+        this.propagationStopped = true;
+        this.immediateStopped = true;
+      }
+    },
+    props || {}
+  );
+}
+
+/* -------------------------------------------------------------- kanvas */
+
+// Kanvas 1x1 yang ketat: getImageData hanya menerima satu piksel yang
+// disalin dengan drawImage(source, sx, sy, 1, 1, 0, 0, 1, 1) ke kanvas 1x1.
+// Ini menjaga agar optimasi "baca satu piksel" tidak diam-diam berubah kembali
+// menjadi kanvas berukuran penuh.
+function makeFakeCanvas(doc) {
+  const canvas = {
+    width: 300,
+    height: 150,
+    drawCalls: [],
+    getContext(type) {
+      if (type !== '2d') return null;
+      return {
+        imageSmoothingEnabled: true,
+        drawImage() {
+          canvas.drawCalls.push(Array.prototype.slice.call(arguments));
+        },
+        getImageData(x, y, w, h) {
+          const call = canvas.drawCalls[canvas.drawCalls.length - 1];
+          if (!call || call.length !== 9) {
+            throw new Error('drawImage harus memakai bentuk sumber-terpotong 9 argumen');
+          }
+          const source = call[0];
+          const sx = call[1];
+          const sy = call[2];
+          const cropped =
+            call[3] === 1 && call[4] === 1 && call[5] === 0 && call[6] === 0 && call[7] === 1 && call[8] === 1;
+          if (canvas.width !== 1 || canvas.height !== 1 || !cropped || x !== 0 || y !== 0 || w !== 1 || h !== 1) {
+            throw new Error('pembacaan harus pada kanvas 1x1 dari satu piksel sumber');
+          }
+          if (source && source.tainted) {
+            const err = new Error('The canvas has been tainted by cross-origin data.');
+            err.name = 'SecurityError';
+            throw err;
+          }
+          if (!source || typeof source.pixelAt !== 'function') {
+            throw new Error('sumber gambar tidak dikenal');
+          }
+          const p = source.pixelAt(sx, sy);
+          return { data: [p.r, p.g, p.b, p.a === undefined ? 255 : p.a] };
+        }
+      };
+    }
+  };
+  doc.createdCanvases.push(canvas);
+  return canvas;
+}
+
+/* ------------------------------------------------------------- dokumen */
+
+class StubDocument {
+  constructor(options) {
+    const opts = options || {};
+    this.nodeType = 9;
+    this.genericQueries = !!opts.genericQueries;
+    this.createdCanvases = [];
+    this.listeners = Object.create(null);
+    this.styleSheets = [];
+    this.activeElement = null;
+    this.baseURI = 'https://example.test/halaman';
+    this.location = { href: 'https://example.test/halaman', origin: 'https://example.test' };
+    this.title = 'Halaman uji';
+    this.execCommandResult = true;
+    this.execCommandCalls = [];
+    this.documentElement = new StubElement(this, 'html');
+    this.body = new StubElement(this, 'body');
+    this.documentElement.appendChild(this.body);
+  }
+
+  createElement(tag) {
+    if (String(tag).toLowerCase() === 'canvas') return makeFakeCanvas(this);
+    return new StubElement(this, tag);
+  }
+
+  createElementNS(ns, tag) {
+    return new StubElement(this, tag, ns);
+  }
+
+  createTextNode(text) {
+    return { nodeType: 3, nodeValue: String(text), parentElement: null, ownerDocument: this };
+  }
+
+  addEventListener(type, fn, options) {
+    const capture = options === true || (options && options.capture === true);
+    (this.listeners[type] || (this.listeners[type] = [])).push({ fn, capture });
+  }
+
+  removeEventListener(type, fn) {
+    const list = this.listeners[type];
+    if (!list) return;
+    const index = list.findIndex((entry) => entry.fn === fn);
+    if (index >= 0) list.splice(index, 1);
+  }
+
+  /** Panggil listener dokumen untuk `type` (urutan: capture lalu bubble). */
+  dispatch(type, event) {
+    const ev = event || makeEvent(type);
+    ev.type = type;
+    const list = (this.listeners[type] || []).slice();
+    const order = list.filter((e) => e.capture).concat(list.filter((e) => !e.capture));
+    for (const entry of order) {
+      if (ev.immediateStopped) break;
+      entry.fn(ev);
+    }
+    return ev;
+  }
+
+  querySelector(selector) {
+    const found = queryAll(this.documentElement, selector);
+    return found.length ? found[0] : null;
+  }
+
+  querySelectorAll(selector) {
+    return queryAll(this.documentElement, selector);
+  }
+
+  execCommand(command) {
+    this.execCommandCalls.push(command);
+    return this.execCommandResult;
+  }
+}
+
+/* --------------------------------------------------------------- style */
+
+// Nilai computed style bawaan yang mendekati browser (nilai yang tidak
+// disetel eksplisit oleh penguji).
+const BASE_STYLE = {
+  display: 'block',
+  position: 'static',
+  visibility: 'visible',
+  opacity: '1',
+  width: 'auto',
+  height: 'auto',
+  marginTop: '0px',
+  marginRight: '0px',
+  marginBottom: '0px',
+  marginLeft: '0px',
+  paddingTop: '0px',
+  paddingRight: '0px',
+  paddingBottom: '0px',
+  paddingLeft: '0px',
+  gap: 'normal',
+  rowGap: 'normal',
+  columnGap: 'normal',
+  fontSize: '16px',
+  fontWeight: '400',
+  lineHeight: 'normal',
+  fontFamily: 'sans-serif',
+  color: 'rgb(0, 0, 0)',
+  backgroundColor: 'rgba(0, 0, 0, 0)',
+  backgroundImage: 'none',
+  backgroundSize: 'auto',
+  backgroundPosition: '0% 0%',
+  backgroundRepeat: 'repeat',
+  backgroundOrigin: 'padding-box',
+  borderTopWidth: '0px',
+  borderRightWidth: '0px',
+  borderBottomWidth: '0px',
+  borderLeftWidth: '0px',
+  borderTopStyle: 'none',
+  borderRightStyle: 'none',
+  borderBottomStyle: 'none',
+  borderLeftStyle: 'none',
+  borderTopColor: 'rgb(0, 0, 0)',
+  borderRightColor: 'rgb(0, 0, 0)',
+  borderBottomColor: 'rgb(0, 0, 0)',
+  borderLeftColor: 'rgb(0, 0, 0)',
+  borderRadius: '0px',
+  flexDirection: 'row',
+  flexWrap: 'nowrap',
+  justifyContent: 'normal',
+  alignItems: 'normal',
+  flexGrow: '0',
+  flexShrink: '1',
+  gridTemplateColumns: 'none',
+  gridTemplateRows: 'none',
+  objectFit: 'fill',
+  objectPosition: '50% 50%',
+  fill: 'rgb(0, 0, 0)',
+  stroke: 'none'
+};
+
+/** CSSStyleDeclaration sederhana untuk menguji pembacaan token :root inline. */
+function makeStyleDeclaration(values) {
+  const names = Object.keys(values);
+  const decl = {
+    length: names.length,
+    getPropertyValue(name) {
+      return Object.prototype.hasOwnProperty.call(values, name) ? values[name] : '';
+    }
+  };
+  names.forEach((name, i) => {
+    decl[i] = name;
+  });
+  return decl;
+}
+
+/** Objek aturan CSS tiruan untuk menguji walkCssRules(). */
+function styleRule(selectorText, values) {
+  return { type: 1, selectorText, style: makeStyleDeclaration(values || {}) };
+}
+
+function groupRule(type, cssRules) {
+  return { type, cssRules };
+}
+
+function importRule(styleSheet) {
+  const rule = { type: 3 };
+  Object.defineProperty(rule, 'styleSheet', {
+    enumerable: true,
+    get() {
+      if (typeof styleSheet === 'function') return styleSheet();
+      return styleSheet;
+    }
+  });
+  return rule;
+}
+
+/* --------------------------------------------------------------- window */
+
+function makeFakeImageClass(resources) {
+  return class FakeImage {
+    constructor() {
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      this.complete = false;
+      this.crossOrigin = null;
+      this.onload = null;
+      this.onerror = null;
+      this.pixelAt = null;
+      this.tainted = false;
+      this._src = '';
+    }
+
+    get src() {
+      return this._src;
+    }
+
+    set src(value) {
+      this._src = String(value);
+      Promise.resolve().then(() => {
+        const res = resources.get(this._src);
+        if (res) {
+          this.naturalWidth = res.width;
+          this.naturalHeight = res.height;
+          this.pixelAt = res.pixelAt || null;
+          this.tainted = !!res.tainted;
+          this.complete = true;
+          if (typeof this.onload === 'function') this.onload();
+        } else if (typeof this.onerror === 'function') {
+          this.onerror();
+        }
+      });
+    }
+
+    decode() {
+      return this.complete ? Promise.resolve() : Promise.reject(new Error('Gambar belum dimuat'));
+    }
+  };
+}
+
+function createWindow(doc, options) {
+  const opts = options || {};
+  const imageResources = new Map();
+  const win = {
+    document: doc,
+    navigator: { userAgent: 'node-test', clipboard: opts.clipboard || null },
+    location: {
+      href: 'https://example.test/halaman',
+      origin: 'https://example.test',
+      protocol: 'https:',
+      host: 'example.test'
+    },
+    innerWidth: 1280,
+    innerHeight: 800,
+    scrollX: 0,
+    scrollY: 0,
+    devicePixelRatio: 1,
+    isSecureContext: true,
+    CSS: { escape: (value) => String(value).replace(/[^\w-]/g, '\\$&') },
+    getComputedStyle(el) {
+      if (!el || el.nodeType !== 1) return Object.assign({}, BASE_STYLE);
+      return Object.assign({}, BASE_STYLE, el.computed || {});
+    },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    requestAnimationFrame(fn) {
+      return setTimeout(() => fn(Date.now()), 0);
+    },
+    cancelAnimationFrame: clearTimeout,
+    addEventListener() {},
+    removeEventListener() {},
+    Image: makeFakeImageClass(imageResources),
+    Blob,
+    URL,
+    atob,
+    btoa,
+    console,
+    captureBitmap: null
+  };
+  win.createImageBitmap = function () {
+    if (!win.captureBitmap) return Promise.reject(new Error('Bitmap tangkapan belum didaftarkan'));
+    return Promise.resolve(win.captureBitmap);
+  };
+  win.window = win;
+  win.self = win;
+  win.globalThis = win;
+  doc.defaultView = win;
+  return { win, imageResources };
+}
+
+function runScript(sandbox, file) {
+  const code = fs.readFileSync(path.join(ROOT, file), 'utf8');
+  vm.runInContext(code, sandbox, { filename: file });
+}
+
+/** Muat content.js; mengembalikan hook uji, API publik, dan stub dokumen. */
+function loadContent() {
+  const doc = new StubDocument();
+  const { win } = createWindow(doc);
+  win.__IC_TEST__ = true;
+  const sandbox = vm.createContext(win);
+  runScript(sandbox, 'content.js');
+  return {
+    window: sandbox,
+    document: doc,
+    hooks: sandbox.__IC_TEST_HOOKS__,
+    api: sandbox.__IC__
+  };
+}
+
+/** Muat color-data.js + color-panel.js; mengembalikan hook uji dan stub. */
+function loadColorPanel(options) {
+  const opts = options || {};
+  const doc = new StubDocument({ genericQueries: true });
+  const { win, imageResources } = createWindow(doc);
+  if (opts.chrome) win.chrome = opts.chrome;
+  win.__IC_TEST__ = true;
+  const sandbox = vm.createContext(win);
+  runScript(sandbox, 'color-data.js');
+  runScript(sandbox, 'color-panel.js');
+  return {
+    window: sandbox,
+    document: doc,
+    hooks: sandbox.__IC_COLOR_TEST_HOOKS__,
+    api: sandbox.__IC_COLOR_PANEL__,
+    images: imageResources
+  };
+}
+
+function makeClock(start) {
+  let now = start;
+  class FakeDate extends Date {
+    static now() {
+      return now;
+    }
+  }
+  return {
+    Date: FakeDate,
+    advance(ms) {
+      now += ms;
+    },
+    now() {
+      return now;
+    }
+  };
+}
+
+/** Muat background.js dengan stub chrome.* ; jam virtual untuk debounce. */
+function loadBackground(options) {
+  const opts = options || {};
+  const clock = makeClock(opts.start || 1000000);
+  const calls = { sendMessage: [], capture: [], badge: [], tabsGet: [], injected: [] };
+  const listeners = {};
+  const state = { active: opts.active !== false, getRejects: false, captureResult: 'data:image/png;base64,AAAA' };
+
+  function replyFor(msg) {
+    if (msg.type === 'IC_QUERY') return { active: false, mode: 'lengkap' };
+    if (msg.type === 'IC_TOGGLE') return { active: !!msg.active, mode: 'lengkap' };
+    if (msg.type === 'IC_COLOR_QUERY') return { ok: true, open: false, busy: false };
+    if (msg.type === 'IC_COLOR_TOGGLE') return { ok: true, open: !!msg.open, busy: false };
+    return null;
+  }
+
+  const chrome = {
+    runtime: {
+      id: 'uji-ekstensi',
+      lastError: null,
+      onMessage: { addListener(fn) { listeners.message = fn; } }
+    },
+    action: {
+      setBadgeText(o) {
+        calls.badge.push(['teks', o]);
+        return Promise.resolve();
+      },
+      setBadgeBackgroundColor(o) {
+        calls.badge.push(['latar', o]);
+        return Promise.resolve();
+      },
+      setBadgeTextColor(o) {
+        calls.badge.push(['depan', o]);
+        return Promise.resolve();
+      },
+      onClicked: { addListener(fn) { listeners.action = fn; } }
+    },
+    tabs: {
+      sendMessage(tabId, msg) {
+        calls.sendMessage.push(msg);
+        return Promise.resolve(replyFor(msg));
+      },
+      get(tabId) {
+        calls.tabsGet.push(tabId);
+        if (state.getRejects) return Promise.reject(new Error('No tab with id'));
+        return Promise.resolve({ id: tabId, active: state.active });
+      },
+      captureVisibleTab(windowId, captureOpts) {
+        calls.capture.push({ windowId, options: captureOpts });
+        return Promise.resolve(state.captureResult);
+      },
+      onRemoved: { addListener(fn) { listeners.removed = fn; } },
+      onUpdated: { addListener(fn) { listeners.updated = fn; } }
+    },
+    commands: {
+      onCommand: { addListener(fn) { listeners.command = fn; } }
+    },
+    scripting: {
+      executeScript(o) {
+        calls.injected.push(o.files);
+        return Promise.resolve();
+      },
+      insertCSS() {
+        return Promise.resolve();
+      }
+    }
+  };
+
+  const sandbox = vm.createContext({ chrome, console, setTimeout, clearTimeout, Date: clock.Date });
+  sandbox.globalThis = sandbox;
+  sandbox.__IC_TEST__ = true;
+  runScript(sandbox, 'background.js');
+  return { window: sandbox, chrome, calls, listeners, state, clock, hooks: sandbox.__IC_TEST_HOOKS__ };
+}
+
+/** Tunggu antrean microtask (rantai async di service worker). */
+function flush() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+module.exports = {
+  HTML_NS,
+  SVG_NS,
+  BASE_STYLE,
+  StubElement,
+  StubDocument,
+  makeEvent,
+  makeStyleDeclaration,
+  styleRule,
+  groupRule,
+  importRule,
+  loadContent,
+  loadColorPanel,
+  loadBackground,
+  flush
+};

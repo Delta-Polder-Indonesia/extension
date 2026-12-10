@@ -12,10 +12,8 @@ html.ic-on * {
 }
 
 html.ic-on [data-ic-ui],
-html.ic-on [data-ui],
 html.ic-on [data-ic-color-host],
-html.ic-on [data-ic-ui] *,
-html.ic-on [data-ui] * {
+html.ic-on [data-ic-ui] * {
   cursor: pointer !important;
 }
 
@@ -28,7 +26,6 @@ html.ic-color-picking * {
 }
 
 html.ic-color-picking [data-ic-ui],
-html.ic-color-picking [data-ui],
 html.ic-color-picking [data-ic-color-host] {
   cursor: pointer !important;
 }
