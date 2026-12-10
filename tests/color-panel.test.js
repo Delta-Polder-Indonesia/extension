@@ -1,0 +1,572 @@
+// Uji regresi color-panel.js (Detektor Warna). Jalankan: npm test (atau node --test).
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const {
+  loadColorPanel,
+  StubDocument,
+  makeEvent,
+  makeStyleDeclaration,
+  styleRule,
+  groupRule,
+  importRule
+} = require('./helpers/harness.js');
+
+// Harness bersama untuk fungsi murni; pengujian UI memakai harness baru.
+const shared = loadColorPanel();
+const hooks = shared.hooks;
+const document = shared.document;
+const window = shared.window;
+
+function hexOf(input) {
+  const c = hooks.parseColor(input);
+  return c ? hooks.formatHex(c) : null;
+}
+
+// Nilai dari dalam vm memiliki prototype realm lain, sehingga deepStrictEqual
+// menolak objek yang sebenarnya identik. Bulatkan dulu lewat JSON.
+function sameValue(actual, expected, message) {
+  assert.deepEqual(JSON.parse(JSON.stringify(actual)), expected, message);
+}
+
+/** Tunggu sampai kondisi terpenuhi (debounce simpan preferensi 120 ms). */
+async function waitFor(predicate, timeoutMs) {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > (timeoutMs || 2000)) throw new Error('waitFor: waktu habis');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+/** Kumpulkan token :root dari daftar stylesheet tiruan. */
+function tokensFrom(sheets) {
+  const doc = new StubDocument();
+  doc.styleSheets = sheets;
+  return hooks.collectRootTokens(doc);
+}
+
+/* ---------------------------------------------------------- display-p3 */
+
+test('color(display-p3 …) dilinearisasi sebelum perkalian matriks', () => {
+  assert.equal(hexOf('color(display-p3 0.5 0.5 0.5)'), '#808080');
+  assert.equal(hexOf('color(display-p3 0.2 0.4 0.6)'), '#1B689D');
+  assert.equal(hexOf('color(display-p3 1 1 1)'), '#FFFFFF');
+  assert.equal(hexOf('color(display-p3 0 0 0)'), '#000000');
+  assert.equal(hexOf('color(display-p3 1 0 0)'), '#FF0000');
+  assert.equal(hexOf('color(display-p3 0 1 0)'), '#00FF00');
+  assert.equal(hexOf('color(display-p3 0 0 1)'), '#0000FF');
+});
+
+test('abu-abu Display-P3 sama dengan abu-abu sRGB pada semua tingkat', () => {
+  for (const v of ['0.2', '0.4', '0.6', '0.8']) {
+    assert.equal(hexOf('color(display-p3 ' + v + ' ' + v + ' ' + v + ')'), hexOf('color(srgb ' + v + ' ' + v + ' ' + v + ')'), v);
+  }
+  // Setara dengan srgb-linear: 0.5 gamma = 0.21404 linear.
+  assert.equal(hexOf('color(display-p3 0.5 0.5 0.5)'), hexOf('color(srgb-linear 0.21404114048223255 0.21404114048223255 0.21404114048223255)'));
+});
+
+test('color(display-p3 …) menjaga alfa dan memotong warna di luar gamut', () => {
+  sameValue(hooks.parseColor('color(display-p3 0.2 0.4 0.6 / 0.25)'), { r: 27, g: 104, b: 157, a: 0.25 });
+  sameValue(hooks.parseColor('color(display-p3 0.2 0.4 0.6 / 25%)'), { r: 27, g: 104, b: 157, a: 0.25 });
+  const out = hooks.parseColor('color(display-p3 1.1 -0.1 0.5)');
+  sameValue([out.r, out.g, out.b], [255, 0, 127]);
+  assert.equal(hooks.parseColor('color(display-p3 0.5 0.5)'), null);
+  assert.equal(hooks.parseColor('color(rec2020 0.5 0.5 0.5)'), null);
+});
+
+/* --------------------------------------------------------------- oklch */
+
+test('oklch() dikonversi ke sRGB', () => {
+  assert.equal(hexOf('oklch(0.7 0.15 30)'), '#ED7665');
+  // Referensi CSS Color 4: merah dan biru primer.
+  assert.equal(hexOf('oklch(62.8% 0.2577 29.23)'), '#FF0000');
+  assert.equal(hexOf('oklch(45.2% 0.3132 264.05)'), '#0000FF');
+  assert.equal(hexOf('oklch(0 0 0)'), '#000000');
+  assert.equal(hexOf('oklch(1 0 0)'), '#FFFFFF');
+  assert.equal(hexOf('oklch(100% 0 0)'), '#FFFFFF');
+  assert.equal(hexOf('oklch(0.5 0 0)'), '#636363');
+  assert.equal(hexOf('oklch(0.7 0.15 30deg)'), '#ED7665');
+  sameValue(hooks.parseColor('oklch(0.7 0.15 30 / 0.5)'), { r: 237, g: 118, b: 101, a: 0.5 });
+  assert.equal(hooks.parseColor('oklch(0.7 0.15)'), null);
+});
+
+/* -------------------------------------------------------- walkCssRules */
+
+test('walkCssRules menelusuri aturan grup (@media, @supports, @layer, @container, @scope)', () => {
+  const tokens = tokensFrom([
+    {
+      cssRules: [
+        styleRule(':root', { '--a': '#ff0000' }),
+        styleRule('.card', { '--ignored': '#00ff00' }),
+        groupRule(4, [styleRule(':root', { '--b': '#00ff00' })]),
+        groupRule(12, [styleRule('html', { '--c': '#0000ff' })]),
+        // Chromium mengembalikan type 0 untuk aturan grup baru.
+        groupRule(0, [styleRule(':root', { '--d': '#ffff00' })]),
+        groupRule(0, [groupRule(0, [styleRule('html.dark', { '--e': '#00ffff' })])]),
+        groupRule(0, [groupRule(4, [styleRule(':root[data-theme="dark"]', { '--f': '#ff00ff' })])]),
+        groupRule(19, [styleRule(':root', { '--g': '#123456' })])
+      ]
+    }
+  ]);
+  sameValue(tokens.map((t) => t.name), ['--a', '--b', '--c', '--d', '--e', '--f', '--g']);
+  sameValue(tokens.map((t) => t.hex), ['#FF0000', '#00FF00', '#0000FF', '#FFFF00', '#00FFFF', '#FF00FF', '#123456']);
+  sameValue(tokens.map((t) => t.selector), [':root', ':root', 'html', ':root', 'html.dark', ':root[data-theme="dark"]', ':root']);
+});
+
+test('walkCssRules membaca @import same-origin dan melewati yang lintas asal', () => {
+  const imported = { cssRules: [styleRule(':root', { '--from-import': 'rgb(1 2 3)' })] };
+  const blocked = importRule(() => {
+    const err = new Error('Cannot access rules');
+    err.name = 'SecurityError';
+    throw err;
+  });
+  const tokens = tokensFrom([
+    { cssRules: [importRule(imported), blocked, styleRule(':root', { '--after': '#123456' })] }
+  ]);
+  sameValue(tokens.map((t) => t.name), ['--from-import', '--after']);
+  assert.equal(tokens[0].hex, '#010203');
+});
+
+test('walkCssRules tidak berhenti karena entri null atau grup yang tidak terbaca', () => {
+  const unreadable = {
+    type: 0,
+    get cssRules() {
+      throw new Error('tidak dapat dibaca');
+    }
+  };
+  const tokens = tokensFrom([
+    { cssRules: [null, styleRule(':root', { '--a': '#111111' }), unreadable, styleRule(':root', { '--b': '#222222' })] },
+    { cssRules: [styleRule(':root', { '--c': '#333333' })] }
+  ]);
+  sameValue(tokens.map((t) => t.name), ['--a', '--b', '--c']);
+});
+
+test('walkCssRules membaca token inline <html> dan membatasi jumlah token', () => {
+  const doc = new StubDocument();
+  doc.documentElement.style = makeStyleDeclaration({ '--inline': '#abcdef' });
+  const many = [];
+  for (let i = 0; i < 200; i++) many.push(styleRule(':root', { ['--t' + i]: '#000000' }));
+  doc.styleSheets = [{ cssRules: many }];
+  const tokens = hooks.collectRootTokens(doc);
+  assert.equal(tokens.length, 150);
+  assert.equal(tokens[0].name, '--inline');
+  assert.equal(tokens[0].selector, ':root (inline)');
+  assert.equal(tokens[1].name, '--t0');
+});
+
+/* ----------------------------------------------------------- ekspor CSS */
+
+test('ekspor CSS menyalin nilai token apa adanya, termasuk yang memuat "*/"', () => {
+  const css = hooks.buildCssVariables(
+    [],
+    [
+      { name: '--icon', value: 'url("a*/b.png")' },
+      { name: '--ratio', value: 'calc(1px / 2)' }
+    ],
+    { url: 'https://example.test/a*/b' }
+  );
+  assert.ok(css.includes('  --icon: url("a*/b.png");'));
+  assert.ok(css.includes('  --ratio: calc(1px / 2);'));
+  assert.ok(css.trim().endsWith('}'));
+  // Komentar kepala tetap aman: '*/' di dalam teks komentar dinetralkan,
+  // sehingga satu-satunya '*/' pada bagian kepala adalah penutup komentar.
+  const header = css.slice(0, css.indexOf(':root {'));
+  assert.ok(header.includes('Sumber: https://example.test/a* /b'));
+  assert.equal(header.split('*/').length - 1, 1);
+  assert.match(header, /Diekspor: \d{4}-\d{2}-\d{2}T[\d:.]+Z \*\//);
+  // Nilai token yang memuat '*/' justru tetap utuh (bukan 'a* /b.png').
+  assert.ok(!css.includes('a* /b.png'));
+  const body = css.slice(css.indexOf('  /* Token asli :root */'));
+  assert.equal(body.split('*/').length - 1, 2);
+});
+
+test('ekspor CSS menulis palet dengan nama warna dan jumlah pemakaian', () => {
+  const css = hooks.buildCssVariables(
+    [{ hex: '#FF0000', count: 3, teks: 2, latar: 1, batas: 0, svg: 0 }],
+    null,
+    { url: 'https://example.test/' }
+  );
+  assert.ok(css.includes(':root {'));
+  assert.ok(css.includes('  --ic-color-01: #FF0000; /* = Red (W3C) · 3x (teks, latar) */'));
+  assert.equal(css.slice(0, css.indexOf(':root {')).split('*/').length - 1, 1);
+  assert.ok(css.trim().endsWith('}'));
+
+  const empty = hooks.buildCssVariables([], null, null);
+  assert.ok(empty.includes('Belum ada warna untuk diekspor'));
+});
+
+test('ekspor CSS melewati nama token tidak valid dan duplikat', () => {
+  const css = hooks.buildCssVariables(
+    [],
+    [
+      { name: '--ok', value: '1' },
+      { name: '--ok', value: '2' },
+      { name: 'bad', value: '3' },
+      { name: '--sp ace', value: '4' },
+      { name: '--ok;x', value: '5' }
+    ],
+    null
+  );
+  assert.ok(css.includes('  --ok: 1;'));
+  assert.ok(!css.includes('--ok: 2;'));
+  assert.ok(!css.includes('bad'));
+  assert.ok(!css.includes('--sp ace'));
+  assert.ok(!css.includes('--ok;x'));
+});
+
+/* --------------------------------------------------------- palet halaman */
+
+test('scanPagePalette menyertakan <html> dan <body>', () => {
+  const doc = new StubDocument();
+  doc.documentElement.computed = { backgroundColor: 'rgb(1, 2, 3)' };
+  doc.body.computed = { backgroundColor: 'rgb(4, 5, 6)' };
+  const div = doc.createElement('div');
+  div.computed = { backgroundColor: 'rgb(7, 8, 9)' };
+  doc.body.appendChild(div);
+
+  const scan = hooks.scanPagePalette(doc);
+  const hexes = scan.colors.map((c) => c.hex);
+  assert.ok(hexes.includes('#010203'));
+  assert.ok(hexes.includes('#040506'));
+  assert.ok(hexes.includes('#070809'));
+  assert.equal(scan.elementsScanned, 3);
+  assert.equal(scan.totalElements, 3);
+});
+
+test('scanPagePalette hanya menghitung warna teks untuk elemen berteks sendiri', () => {
+  const doc = new StubDocument();
+  const inherited = { color: 'rgb(10, 20, 30)' };
+  doc.documentElement.computed = inherited;
+  doc.body.computed = inherited;
+  const wrapper = doc.createElement('div');
+  wrapper.computed = inherited;
+  doc.body.appendChild(wrapper);
+  const leaf = doc.createElement('span');
+  leaf.computed = { color: 'rgb(200, 100, 50)' };
+  leaf.appendChild(doc.createTextNode('Teks'));
+  wrapper.appendChild(leaf);
+  const sibling = doc.createElement('span');
+  sibling.computed = inherited;
+  sibling.appendChild(doc.createTextNode('Lain'));
+  wrapper.appendChild(sibling);
+  const blank = doc.createElement('i');
+  blank.computed = { color: 'rgb(1, 1, 1)' };
+  wrapper.appendChild(blank);
+  const whitespace = doc.createElement('em');
+  whitespace.computed = { color: 'rgb(2, 2, 2)' };
+  whitespace.appendChild(doc.createTextNode('   '));
+  wrapper.appendChild(whitespace);
+
+  const byHex = new Map(hooks.scanPagePalette(doc).colors.map((c) => [c.hex, c]));
+  // Warna warisan hanya dihitung sekali: pada elemen yang benar-benar berteks.
+  assert.equal(byHex.get('#0A141E').teks, 1);
+  assert.equal(byHex.get('#C86432').teks, 1);
+  // Elemen tanpa teks dan elemen yang hanya berisi spasi tidak dihitung.
+  assert.ok(!byHex.has('#010101'));
+  assert.ok(!byHex.has('#020202'));
+});
+
+test('scanPagePalette mengomposit warna semi-transparan di atas latar efektif', () => {
+  const doc = new StubDocument();
+  doc.body.computed = { backgroundColor: 'rgb(255, 0, 0)' };
+  const panel = doc.createElement('div');
+  panel.computed = { backgroundColor: 'rgba(0, 0, 0, 0.5)' };
+  doc.body.appendChild(panel);
+  const label = doc.createElement('span');
+  label.computed = { color: 'rgba(255, 255, 255, 0.5)' };
+  label.appendChild(doc.createTextNode('Label'));
+  panel.appendChild(label);
+
+  const byHex = new Map(hooks.scanPagePalette(doc).colors.map((c) => [c.hex, c]));
+  // Hitam 50% di atas merah, bukan di atas putih.
+  assert.equal(byHex.get('#800000').latar, 1);
+  assert.ok(!byHex.has('#808080'));
+  // Teks putih 50% di atas latar efektif panel (#800000).
+  assert.equal(byHex.get('#C08080').teks, 1);
+  assert.ok(!byHex.has('#FFFFFF'));
+});
+
+/* ------------------------------------------------------ pemetaan piksel */
+
+test('mapPointToImage mematuhi object-fit dan object-position', () => {
+  const img = document.createElement('img');
+  img.naturalWidth = 200;
+  img.naturalHeight = 100;
+  img.rect = { left: 0, top: 0, width: 100, height: 100 };
+
+  // fill: 1 px natural = 0.5 px CSS.
+  let m = hooks.mapPointToImage(img, 50, 50);
+  sameValue([m.x, m.y, m.inside], [100, 50, true]);
+
+  // contain: skala 0.5, gambar 100x50 di tengah vertikal (offset 25).
+  img.computed = { objectFit: 'contain' };
+  m = hooks.mapPointToImage(img, 50, 50);
+  sameValue([m.x, m.y, m.inside], [100, 50, true]);
+  assert.equal(hooks.mapPointToImage(img, 50, 10).inside, false);
+
+  // cover: skala 1, gambar 200x100 terpusat (offset x -50) — area yang
+  // terlihat adalah natural x 50..150.
+  img.computed = { objectFit: 'cover' };
+  m = hooks.mapPointToImage(img, 50, 50);
+  sameValue([m.x, m.y, m.inside], [100, 50, true]);
+  m = hooks.mapPointToImage(img, 5, 50);
+  sameValue([m.x, m.y, m.inside], [55, 50, true]);
+  assert.equal(hooks.mapPointToImage(img, 150, 50).inside, false);
+
+  // Sintaks 4 nilai: right 10px bottom 20px.
+  img.computed = { objectFit: 'contain', objectPosition: 'right 10px bottom 20px' };
+  m = hooks.mapPointToImage(img, 80, 40);
+  sameValue([m.x, m.y, m.inside], [180, 20, true]);
+
+  // calc() tidak dapat dipetakan: jangan menebak posisi.
+  img.computed = { objectFit: 'contain', objectPosition: 'calc(50% - 2px) 0px' };
+  assert.equal(hooks.mapPointToImage(img, 50, 50), null);
+});
+
+test('sampleSameOrigin membaca satu piksel lewat kanvas 1x1', async () => {
+  const img = document.createElement('img');
+  img.naturalWidth = 4000;
+  img.naturalHeight = 3000;
+  img.rect = { left: 0, top: 0, width: 400, height: 300 };
+  img.pixelAt = (x, y) => (x === 2000 && y === 1500 ? { r: 0x12, g: 0x34, b: 0x56 } : { r: 0, g: 0, b: 0 });
+
+  const before = document.createdCanvases.length;
+  const result = await hooks.sampleSameOrigin(img, 200, 150);
+  sameValue(result, { ok: true, hex: '#123456', x: 2000, y: 1500 });
+
+  const canvas = document.createdCanvases[before];
+  assert.equal(canvas.width, 1);
+  assert.equal(canvas.height, 1);
+  assert.equal(canvas.drawCalls.length, 1);
+  assert.equal(canvas.drawCalls[0][0], img);
+  sameValue(canvas.drawCalls[0].slice(1), [2000, 1500, 1, 1, 0, 0, 1, 1]);
+});
+
+test('sampleSameOrigin menolak titik di luar gambar dan kanvas yang tainted', async () => {
+  const img = document.createElement('img');
+  img.naturalWidth = 100;
+  img.naturalHeight = 100;
+  img.rect = { left: 0, top: 0, width: 100, height: 100 };
+  img.pixelAt = () => ({ r: 1, g: 2, b: 3 });
+
+  sameValue(await hooks.sampleSameOrigin(img, 150, 50), { ok: false, reason: 'outside-image' });
+  sameValue(await hooks.sampleSameOrigin(null, 0, 0), { ok: false, reason: 'no-image' });
+  sameValue(await hooks.sampleSameOrigin(document.createElement('div'), 0, 0), { ok: false, reason: 'unsupported' });
+
+  img.tainted = true;
+  sameValue(await hooks.sampleSameOrigin(img, 50, 50), { ok: false, reason: 'tainted' });
+});
+
+test('sampleSameOrigin memetakan gambar latar dengan background-size/-position/-repeat', async () => {
+  const url = 'https://example.test/bg.png';
+  shared.images.set(url, {
+    width: 100,
+    height: 100,
+    pixelAt: (x, y) => (x === 50 && y === 50 ? { r: 0x12, g: 0x34, b: 0x56 } : { r: 0, g: 0, b: 0 })
+  });
+  const el = document.createElement('div');
+  el.rect = { left: 100, top: 50, width: 200, height: 100 };
+  el.computed = {
+    backgroundImage: 'url("' + url + '")',
+    backgroundSize: '50px 50px',
+    backgroundPosition: '10px 20px',
+    backgroundRepeat: 'no-repeat'
+  };
+  const target = { element: el, url, kind: 'background' };
+
+  // Ubin pertama berukuran 50x50 di (110, 70): titik (135, 95) -> piksel (50, 50).
+  let result = await hooks.sampleSameOrigin(target, 135, 95);
+  sameValue(result, { ok: true, hex: '#123456', x: 50, y: 50 });
+
+  // no-repeat: titik di luar ubin tidak tertutup gambar.
+  sameValue(await hooks.sampleSameOrigin(target, 105, 55), { ok: false, reason: 'outside-image' });
+
+  // repeat: titik di ubin kedua dipetakan secara modulo.
+  el.computed.backgroundRepeat = 'repeat';
+  result = await hooks.sampleSameOrigin(target, 185, 145);
+  sameValue(result, { ok: true, hex: '#123456', x: 50, y: 50 });
+
+  // cover: ubin 200x100 memenuhi kotak, titik (200, 100) -> piksel (50, 50).
+  el.computed.backgroundSize = 'cover';
+  el.computed.backgroundPosition = '50% 50%';
+  result = await hooks.sampleSameOrigin(target, 200, 100);
+  sameValue(result, { ok: true, hex: '#123456', x: 50, y: 50 });
+
+  // Ukuran tidak didukung (calc) dan beberapa layer: jangan menebak.
+  el.computed.backgroundSize = 'calc(50% - 2px) auto';
+  sameValue(await hooks.sampleSameOrigin(target, 200, 100), { ok: false, reason: 'unmapped' });
+  el.computed.backgroundSize = 'cover';
+  el.computed.backgroundImage = 'url("' + url + '"), url("' + url + '")';
+  sameValue(await hooks.sampleSameOrigin(target, 200, 100), { ok: false, reason: 'multi-layer' });
+});
+
+test('sampleSameOrigin memuat gambar latar lintas asal secara anonymous', async () => {
+  const url = 'https://cdn.example.test/bg.png';
+  shared.images.set(url, { width: 10, height: 10, pixelAt: () => ({ r: 9, g: 9, b: 9 }) });
+  const created = [];
+  const Base = window.Image;
+  window.Image = class extends Base {
+    constructor() {
+      super();
+      created.push(this);
+    }
+  };
+  try {
+    const el = document.createElement('div');
+    el.rect = { left: 0, top: 0, width: 20, height: 20 };
+    el.computed = { backgroundImage: 'url("' + url + '")', backgroundSize: 'auto', backgroundPosition: '0px 0px' };
+    const result = await hooks.sampleSameOrigin({ element: el, url, kind: 'background' }, 5, 5);
+    sameValue(result, { ok: true, hex: '#090909', x: 5, y: 5 });
+    assert.equal(created.length, 1);
+    assert.equal(created[0].crossOrigin, 'anonymous');
+
+    // Gambar yang gagal dimuat tidak membuat proses memilih macet.
+    const missing = { element: el, url: 'https://cdn.example.test/hilang.png', kind: 'background' };
+    sameValue(await hooks.sampleSameOrigin(missing, 5, 5), { ok: false, reason: 'bg-load-failed' });
+  } finally {
+    window.Image = Base;
+  }
+});
+
+test('sampleViewportCapture memotong satu piksel dari bitmap tangkapan', async () => {
+  const bitmap = {
+    width: 2560,
+    height: 1440,
+    closed: false,
+    pixelAt(x, y) {
+      return x === 1280 && y === 720 ? { r: 0xab, g: 0xcd, b: 0xef } : { r: 0, g: 0, b: 0 };
+    },
+    close() {
+      this.closed = true;
+    }
+  };
+  window.captureBitmap = bitmap;
+
+  const before = document.createdCanvases.length;
+  const result = await hooks.sampleViewportCapture('data:image/png;base64,AAAA', 640, 360, { width: 1280, height: 720 });
+  sameValue(result, { ok: true, hex: '#ABCDEF', x: 1280, y: 720, bitmapWidth: 2560, bitmapHeight: 1440 });
+
+  const canvas = document.createdCanvases[before];
+  assert.equal(canvas.width, 1);
+  assert.equal(canvas.height, 1);
+  assert.equal(canvas.drawCalls.length, 1);
+  assert.equal(canvas.drawCalls[0][0], bitmap);
+  sameValue(canvas.drawCalls[0].slice(1), [1280, 720, 1, 1, 0, 0, 1, 1]);
+  assert.equal(bitmap.closed, true);
+});
+
+/* ------------------------------------------------------------- UI panel */
+
+test('panel memakai shadow root tertutup', () => {
+  const panel = loadColorPanel();
+  panel.hooks.open();
+  const els = panel.hooks.getEls();
+  assert.equal(els.shadow.mode, 'closed');
+  assert.equal(els.host.shadowRoot, null);
+});
+
+test('Esc di dalam input panel tidak menutup panel', () => {
+  const panel = loadColorPanel();
+  panel.hooks.startPointPick();
+  const state = panel.hooks.getState();
+  const host = panel.hooks.getEls().host;
+  const input = panel.document.createElement('input');
+
+  // Event dari dalam shadow root di-retarget ke host; composedPath()[0]
+  // memberi node asli di dalam panel.
+  const inInput = makeEvent('keydown', {
+    key: 'Escape',
+    target: host,
+    composedPath: () => [input, host, panel.document.body, panel.document.documentElement]
+  });
+  panel.document.dispatch('keydown', inInput);
+  assert.equal(state.open, true);
+  assert.equal(state.picking, 'point');
+  assert.equal(inInput.defaultPrevented, false);
+
+  // Dari tombol (bukan input): Esc membatalkan pemilihan.
+  const button = panel.document.createElement('button');
+  const inButton = makeEvent('keydown', {
+    key: 'Escape',
+    target: host,
+    composedPath: () => [button, host, panel.document.body, panel.document.documentElement]
+  });
+  panel.document.dispatch('keydown', inButton);
+  assert.equal(state.picking, null);
+  assert.equal(inButton.defaultPrevented, true);
+
+  // Tanpa pemilihan aktif, Esc menutup panel.
+  const closing = makeEvent('keydown', {
+    key: 'Escape',
+    target: host,
+    composedPath: () => [button, host, panel.document.body, panel.document.documentElement]
+  });
+  panel.document.dispatch('keydown', closing);
+  assert.equal(state.open, false);
+});
+
+test('klik halaman ditelan selama tangkapan piksel berjalan', () => {
+  const panel = loadColorPanel();
+  panel.hooks.startPointPick();
+  const state = panel.hooks.getState();
+  state.busy = 'capture';
+
+  const link = panel.document.createElement('a');
+  const click = makeEvent('click', { target: link, clientX: 10, clientY: 10 });
+  panel.document.dispatch('click', click);
+  assert.equal(click.defaultPrevented, true);
+  assert.equal(click.propagationStopped, true);
+  assert.equal(state.current, null);
+
+  const down = makeEvent('mousedown', { target: link });
+  panel.document.dispatch('mousedown', down);
+  assert.equal(down.defaultPrevented, true);
+});
+
+test('memuat riwayat dan memeriksa HEX menyimpan tab aktif', async () => {
+  const saved = [];
+  const chrome = {
+    runtime: { id: 'uji-ekstensi', lastError: null, onMessage: { addListener() {} }, sendMessage() {} },
+    storage: {
+      local: {
+        get: () => Promise.resolve({ icColorHistory: [], icColorPrefs: {} }),
+        set: (values) => {
+          saved.push(values);
+          return Promise.resolve();
+        }
+      }
+    }
+  };
+  const panel = loadColorPanel({ chrome });
+  await panel.hooks.ready;
+  panel.hooks.open();
+  const state = panel.hooks.getState();
+  const root = panel.hooks.getEls().root;
+  const clickRoot = (btn) => root.listeners.click[0].fn(makeEvent('click', { target: btn }));
+
+  state.tab = 'riwayat';
+  state.history = [{ hex: '#123456', role: 'pipet', source: 'uji', tag: '', ts: 1 }];
+  const historyBtn = panel.document.createElement('button');
+  historyBtn.setAttribute('data-act', 'history-load');
+  historyBtn.setAttribute('data-idx', '0');
+  clickRoot(historyBtn);
+  assert.equal(state.tab, 'live');
+  assert.equal(state.current.hex, '#123456');
+
+  await waitFor(() => saved.length >= 1);
+  sameValue(saved.map((v) => v.icColorPrefs.tab), ['live']);
+
+  state.tab = 'basis';
+  const hexBtn = panel.document.createElement('button');
+  hexBtn.setAttribute('data-act', 'inspect-hex');
+  hexBtn.setAttribute('data-hex', '#ABCDEF');
+  hexBtn.setAttribute('data-role', 'basis');
+  clickRoot(hexBtn);
+  assert.equal(state.tab, 'live');
+  assert.equal(state.current.hex, '#ABCDEF');
+
+  await waitFor(() => saved.length >= 2);
+  sameValue(saved.map((v) => v.icColorPrefs.tab), ['live', 'live']);
+});

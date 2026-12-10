@@ -227,9 +227,15 @@
     return c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
   }
 
-  function srgbToLinear(c) {
-    c = clamp(c / 255, 0, 1);
+  // Fungsi transfer sRGB untuk kanal 0..1 (gamma-encoded -> linear). Kanal
+  // di luar 0..1 (warna di luar gamut) tetap dipetakan lewat ruas linear
+  // seperti pada CSS Color 4; pemotongan gamut dilakukan di akhir.
+  function gammaToLinear(c) {
     return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+
+  function srgbToLinear(c) {
+    return gammaToLinear(clamp(c / 255, 0, 1));
   }
 
   // OKLCH (dipakai banyak stylesheet modern, termasuk Tailwind v4) -> sRGB.
@@ -254,14 +260,21 @@
     };
   }
 
-  // Display-P3 (D65) -> XYZ -> linear sRGB.
+  // Display-P3 (D65) -> XYZ -> linear sRGB. Kanal color(display-p3 …)
+  // memakai fungsi transfer sRGB (gamma-encoded), jadi harus dilinearisasi
+  // dulu; tanpa itu abu-abu 50% keluar sebagai #BCBCBC, bukan #808080.
+  // Matriks memakai presisi penuh CSS Color 4 supaya sumbu netral tetap
+  // netral (pembulatan 8 desimal membuat abu-abu bergeser satu tingkat).
   function p3ToRgb(r, g, b, alpha) {
-    var x = 0.48657095 * r + 0.26566769 * g + 0.19821729 * b;
-    var y = 0.22897456 * r + 0.69173852 * g + 0.07928691 * b;
-    var z = 0.04511338 * g + 1.04394437 * b;
-    var lr = 3.24096994 * x - 1.53738318 * y - 0.49861076 * z;
-    var lg = -0.96924364 * x + 1.8759675 * y + 0.04155506 * z;
-    var lb = 0.05563008 * x - 0.20397696 * y + 1.05697151 * z;
+    var lr0 = gammaToLinear(r);
+    var lg0 = gammaToLinear(g);
+    var lb0 = gammaToLinear(b);
+    var x = 0.4865709486482162 * lr0 + 0.26566769316909306 * lg0 + 0.1982172852343625 * lb0;
+    var y = 0.2289745640697488 * lr0 + 0.6917385218365064 * lg0 + 0.079286914093745 * lb0;
+    var z = 0.04511338185890264 * lg0 + 1.043944368900976 * lb0;
+    var lr = 3.2409699419045226 * x - 1.537383177570094 * y - 0.4986107602930034 * z;
+    var lg = -0.9692436362808796 * x + 1.8759675015077202 * y + 0.04155505740717559 * z;
+    var lb = 0.05563007969699366 * x - 0.20397695888897652 * y + 1.0569715142428786 * z;
     return {
       r: roundByte(linearToSrgb(lr) * 255),
       g: roundByte(linearToSrgb(lg) * 255),
@@ -595,6 +608,7 @@
       cur = cur.parentElement;
     }
     var acc = { r: WHITE.r, g: WHITE.g, b: WHITE.b, a: 1 };
+    var behind = acc;
     var own = null;
     var source = null;
     var imageOn = false;
@@ -611,6 +625,9 @@
       if (node === el) {
         own = c && c.a > 0 ? c : null;
         if (hasBackgroundImage(cs)) imageOn = node;
+        // Komposit leluhur sebelum latar milik sendiri: dipakai sebagai dasar
+        // komposit latar semi-transparan milik elemen itu sendiri.
+        behind = acc;
       }
       if (c && c.a > 0) {
         acc = compositeOver(c, acc);
@@ -624,6 +641,7 @@
       hex: formatHex(acc),
       own: own,
       ownHex: own ? formatHex(acc) : null,
+      behind: behind,
       source: source,
       sourceTag: source ? shortTag(source) : 'kanvas putih',
       imageElement: imageOn
@@ -812,13 +830,33 @@
     if (!rules || depth > 6 || order.length >= MAX_ROOT_TOKENS) return;
     for (var i = 0; i < rules.length && order.length < MAX_ROOT_TOKENS; i++) {
       var rule = rules[i];
-      if (rule.type === 1 && isRootSelector(rule.selectorText)) {
-        var sels = rule.selectorText.split(',').map(function (s) { return s.trim(); });
+      if (!rule) continue;
+      if (rule.type === 1) {
+        if (!isRootSelector(rule.selectorText)) continue;
+        var sels = String(rule.selectorText).split(',').map(function (s) { return s.trim(); });
         for (var s = 0; s < sels.length; s++) {
           if (isRootSelector(sels[s])) collectCustomPropsFromStyle(rule.style, sels[s], map, order);
         }
-      } else if ((rule.type === 4 || rule.type === 12) && rule.cssRules) {
-        walkCssRules(rule.cssRules, map, order, depth + 1);
+      } else if (rule.type === 3) {
+        // @import: stylesheet yang diimpor dapat dibaca bila same-origin/CORS.
+        try {
+          var imported = rule.styleSheet;
+          if (imported && imported.cssRules) walkCssRules(imported.cssRules, map, order, depth + 1);
+        } catch (err) {
+          // Stylesheet lintas asal tanpa CORS: cssRules melempar SecurityError.
+        }
+      } else {
+        // @media, @supports, @layer, @container, @scope, @starting-style.
+        // Chromium mengembalikan type 0 untuk aturan grup baru (bukan 4/12),
+        // jadi penelusuran tidak boleh bergantung pada nomor type. Akses
+        // cssRules dilakukan di dalam try agar satu grup yang gagal dibaca
+        // tidak menghentikan penelusuran aturan lain pada stylesheet itu.
+        try {
+          var inner = rule.cssRules;
+          if (inner) walkCssRules(inner, map, order, depth + 1);
+        } catch (err) {
+          // Aturan grup yang tidak dapat dibaca: lewati.
+        }
       }
     }
   }
@@ -846,14 +884,26 @@
     var map = Object.create(null);
     var scanned = 0;
     var skippedHidden = 0;
-    var root = doc.body || doc.documentElement;
-    var nodes = root ? root.querySelectorAll('*') : [];
+
+    // Sertakan <html> dan <body> sendiri: latar utama halaman sering hanya
+    // dideklarasikan di sana dan tidak akan muncul pada querySelectorAll('*').
+    var nodes = [];
+    if (doc.documentElement) nodes.push(doc.documentElement);
+    if (doc.body && doc.body !== doc.documentElement) nodes.push(doc.body);
+    var scope = doc.body || doc.documentElement;
+    if (scope && scope.querySelectorAll) {
+      var descendants = scope.querySelectorAll('*');
+      for (var n = 0; n < descendants.length; n++) nodes.push(descendants[n]);
+    }
     var truncated = nodes.length > limit;
 
-    function bump(raw, role, el) {
+    function bump(raw, role, el, kind) {
       var c = parseColor(raw);
       if (!c || c.a <= 0) return;
-      if (c.a < 1) c = compositeOver(c, WHITE);
+      // Warna semi-transparan dikomposit di atas latar efektif elemen (bukan
+      // selalu putih) supaya palet mencerminkan warna yang benar-benar tampil.
+      // Latar efektif hanya dihitung bila memang ada kanal transparan.
+      if (c.a < 1) c = compositeOver(c, effectiveBase(el, kind));
       var hex = formatHex(c);
       var item = map[hex];
       if (!item) {
@@ -861,6 +911,24 @@
       }
       item.count++;
       item[role]++;
+    }
+
+    // Latar efektif dihitung lazily per elemen: hanya kanal semi-transparan
+    // yang membutuhkannya. 'behind' = komposit leluhur (dasar latar milik
+    // sendiri); 'rgba' = latar efektif termasuk milik sendiri (dasar teks,
+    // batas, fill/stroke).
+    var effEl = null;
+    var effCache = null;
+    function effectiveBase(el, kind) {
+      if (effEl !== el) {
+        effEl = el;
+        try {
+          effCache = effectiveBackground(el);
+        } catch (err) {
+          effCache = { rgba: WHITE, behind: WHITE };
+        }
+      }
+      return kind === 'behind' ? effCache.behind : effCache.rgba;
     }
 
     for (var i = 0; i < nodes.length && scanned < limit; i++) {
@@ -879,21 +947,24 @@
         skippedHidden++;
         continue;
       }
+      // Warna teks hanya dihitung bila elemen memang memuat teks sendiri,
+      // bukan sekadar mewarisi `color` dari leluhurnya.
+      var ownText = hasOwnText(el);
       if (el.namespaceURI === SVG_NS) {
         var lower = tag.toLowerCase();
-        if (SVG_FILL_TAGS[lower] && lower !== 'polyline') bump(cs.fill, 'svg', el);
-        if (cs.stroke !== 'none') bump(cs.stroke, 'svg', el);
-        if (lower === 'text' || lower === 'tspan') bump(cs.color, 'teks', el);
+        if (SVG_FILL_TAGS[lower] && lower !== 'polyline') bump(cs.fill, 'svg', el, 'rgba');
+        if (cs.stroke !== 'none') bump(cs.stroke, 'svg', el, 'rgba');
+        if (ownText) bump(cs.color, 'teks', el, 'rgba');
         continue;
       }
-      bump(cs.color, 'teks', el);
+      if (ownText) bump(cs.color, 'teks', el, 'rgba');
       var bg = parseColor(cs.backgroundColor);
-      if (bg && bg.a > 0) bump(cs.backgroundColor, 'latar', el);
+      if (bg && bg.a > 0) bump(cs.backgroundColor, 'latar', el, 'behind');
       for (var s = 0; s < BORDER_SIDES.length; s++) {
         var side = BORDER_SIDES[s].key;
         var w = parseFloat(cs['border' + side + 'Width']) || 0;
         var st = cs['border' + side + 'Style'];
-        if (w > 0 && st !== 'none' && st !== 'hidden') bump(cs['border' + side + 'Color'], 'batas', el);
+        if (w > 0 && st !== 'none' && st !== 'hidden') bump(cs['border' + side + 'Color'], 'batas', el, 'rgba');
       }
     }
 
@@ -967,7 +1038,11 @@
         var tok = tokens[t];
         if (!/^--[A-Za-z0-9_-]+$/.test(tok.name) || seen[tok.name]) continue;
         seen[tok.name] = true;
-        lines.push('  ' + tok.name + ': ' + safeComment(tok.value) + ';');
+        // Nilai deklarasi disalin apa adanya: safeComment() mengganti '*/'
+        // menjadi '* /' sehingga merusak nilai yang sah (mis. url("a*/b.png")).
+        // Nilai dari stylesheet sudah valid sebagai nilai deklarasi; hanya
+        // teks komentar yang perlu dinetralkan.
+        lines.push('  ' + tok.name + ': ' + tok.value + ';');
       }
     }
     lines.push('}');
@@ -1019,22 +1094,83 @@
 
   /* ============================================ pemetaan piksel foto */
 
-  function parseObjectPosition(value) {
-    var parts = String(value || '50% 50%').trim().split(/\s+/);
-    function axis(token) {
-      if (token === 'center') return { ratio: 0.5, px: 0 };
-      if (token === 'left' || token === 'top') return { ratio: 0, px: 0 };
-      if (token === 'right' || token === 'bottom') return { ratio: 1, px: 0 };
-      if (/%$/.test(token)) return { ratio: clamp(parseFloat(token) / 100, 0, 1), px: 0 };
-      var px = parseFloat(token);
-      return { ratio: 0, px: isFinite(px) ? px : 0 };
+  // <percentage> | <length> px -> { edge: null, value, unit } atau null.
+  function parsePositionOffset(token) {
+    var t = String(token).trim().toLowerCase();
+    if (/%$/.test(t)) {
+      var p = parseFloat(t);
+      return isFinite(p) ? { edge: null, value: p, unit: '%' } : null;
     }
-    var first = parts[0] || '50%';
-    var second = parts[1] || '50%';
-    if (first === 'top' || first === 'bottom') {
-      var tmp = first; first = second; second = tmp;
+    if (/^-?[\d.]+px$/.test(t)) return { edge: null, value: parseFloat(t), unit: 'px' };
+    // calc(), var(), satuan lain: tidak dapat dipetakan.
+    return null;
+  }
+
+  /**
+   * background-position / object-position -> { x, y } dengan spesifikasi
+   * { edge: 0 | 0.5 | 1 | null, value, unit }. Mendukung sintaks 1–4 nilai
+   * (`center`, `10px 20px`, `right 10px bottom 20px`). Mengembalikan null
+   * untuk nilai yang tidak dapat dipetakan (calc(), var()) agar pemanggil
+   * jatuh ke tangkapan viewport, bukan menebak posisi.
+   */
+  function parsePosition(value) {
+    var parts = String(value === undefined || value === null || value === '' ? '50% 50%' : value)
+      .trim().toLowerCase().split(/\s+/).filter(Boolean);
+    var x = null;
+    var y = null;
+
+    function isEdgeX(t) { return t === 'left' || t === 'right'; }
+    function isEdgeY(t) { return t === 'top' || t === 'bottom'; }
+    function isKeyword(t) { return isEdgeX(t) || isEdgeY(t) || t === 'center'; }
+
+    var i = 0;
+    while (i < parts.length) {
+      var t = parts[i];
+      var next = parts[i + 1];
+      var hasOffset = next !== undefined && !isKeyword(next);
+      if (isEdgeX(t) || isEdgeY(t)) {
+        var spec = { edge: (t === 'left' || t === 'top') ? 0 : 1, value: 0, unit: 'px' };
+        if (hasOffset) {
+          var off = parsePositionOffset(next);
+          if (!off) return null;
+          spec.value = off.value;
+          spec.unit = off.unit;
+        }
+        if (isEdgeX(t)) {
+          if (x) return null;
+          x = spec;
+        } else {
+          if (y) return null;
+          y = spec;
+        }
+        i += hasOffset ? 2 : 1;
+      } else if (t === 'center') {
+        if (!x) x = { edge: 0.5, value: 0, unit: 'px' };
+        else if (!y) y = { edge: 0.5, value: 0, unit: 'px' };
+        else return null;
+        i++;
+      } else {
+        var o = parsePositionOffset(t);
+        if (!o) return null;
+        if (!x) x = o;
+        else if (!y) y = o;
+        else return null;
+        i++;
+      }
     }
-    return { x: axis(first), y: axis(second) };
+    if (!x) x = { edge: 0.5, value: 0, unit: 'px' };
+    if (!y) y = { edge: 0.5, value: 0, unit: 'px' };
+    return { x: x, y: y };
+  }
+
+  // Offset awal gambar dari tepi kiri/atas area posisi.
+  function positionOffset(spec, area, image) {
+    if (!spec) return (area - image) * 0.5;
+    var free = area - image;
+    if (spec.edge === null) return spec.unit === '%' ? free * spec.value / 100 : spec.value;
+    if (spec.edge === 0.5) return free * 0.5;
+    var d = spec.unit === '%' ? free * spec.value / 100 : spec.value;
+    return spec.edge === 0 ? d : free - d;
   }
 
   /** Petakan klik viewport ke piksel natural <img> dengan mematuhi object-fit. */
@@ -1062,7 +1198,8 @@
     var containScale = Math.min(cw / nw, ch / nh);
     var scaleX = cw / nw;
     var scaleY = ch / nh;
-    var pos = parseObjectPosition(cs.objectPosition);
+    var pos = parsePosition(cs.objectPosition);
+    if (!pos) return null;
     var scale = 1;
     if (fit === 'contain') scale = containScale;
     else if (fit === 'cover') scale = Math.max(cw / nw, ch / nh);
@@ -1073,8 +1210,8 @@
     }
     var dw = nw * scaleX;
     var dh = nh * scaleY;
-    var ox = (cw - dw) * pos.x.ratio + pos.x.px;
-    var oy = (ch - dh) * pos.y.ratio + pos.y.px;
+    var ox = positionOffset(pos.x, cw, dw);
+    var oy = positionOffset(pos.y, ch, dh);
     var nx = (clientX - left - ox) / scaleX;
     var ny = (clientY - top - oy) / scaleY;
     var inside = clientX >= left && clientX <= left + cw && clientY >= top && clientY <= top + ch &&
@@ -1107,71 +1244,142 @@
     return null;
   }
 
-  /** Sampel kanvas same-origin (tanpa kuota); melempar kode 'TAINTED' bila CORS menolak. */
-  function sampleSameOrigin(target, clientX, clientY) {
-    if (!target) return { ok: false, reason: 'no-image' };
-    var el = target.element || target;
-    var tag = el.tagName;
-    var canvas = document.createElement('canvas');
-    var sx;
-    var sy;
-    var w = 1;
-    var h = 1;
-    var source = el;
-
-    if (tag === 'IMG') {
-      var mapped = mapPointToImage(el, clientX, clientY);
-      if (!mapped || !mapped.inside) return { ok: false, reason: 'outside-image' };
-      canvas.width = el.naturalWidth;
-      canvas.height = el.naturalHeight;
-      sx = mapped.x;
-      sy = mapped.y;
-    } else if (tag === 'CANVAS') {
-      var cr = el.getBoundingClientRect();
-      if (!cr.width || !cr.height || !el.width || !el.height) return { ok: false, reason: 'empty-canvas' };
-      canvas.width = el.width;
-      canvas.height = el.height;
-      sx = clamp(Math.floor(((clientX - cr.left) / cr.width) * el.width), 0, el.width - 1);
-      sy = clamp(Math.floor(((clientY - cr.top) / cr.height) * el.height), 0, el.height - 1);
-    } else if (tag === 'VIDEO') {
-      var vr = el.getBoundingClientRect();
-      if (!el.videoWidth || !el.videoHeight || !vr.width || !vr.height) return { ok: false, reason: 'video-not-ready' };
-      canvas.width = el.videoWidth;
-      canvas.height = el.videoHeight;
-      sx = clamp(Math.floor(((clientX - vr.left) / vr.width) * el.videoWidth), 0, el.videoWidth - 1);
-      sy = clamp(Math.floor(((clientY - vr.top) / vr.height) * el.videoHeight), 0, el.videoHeight - 1);
-    } else if (target.kind === 'background') {
-      var br = el.getBoundingClientRect();
-      if (!br.width || !br.height) return { ok: false, reason: 'empty-box' };
-      w = Math.max(1, Math.round(br.width));
-      h = Math.max(1, Math.round(br.height));
-      canvas.width = w;
-      canvas.height = h;
-      sx = clamp(Math.floor(clientX - br.left), 0, w - 1);
-      sy = clamp(Math.floor(clientY - br.top), 0, h - 1);
+  /**
+   * Muat gambar dan tunggu sampai bitmap-nya siap digambar. img.decode()
+   * dipakai bila tersedia (menunggu decode penuh), onload menjadi fallback.
+   */
+  function loadImage(url, crossOrigin) {
+    return new Promise(function (resolve, reject) {
       var img = new Image();
-      if (/^https?:\/\//i.test(target.url) && new URL(target.url, document.baseURI).origin !== location.origin) {
-        img.crossOrigin = 'anonymous';
+      if (crossOrigin) img.crossOrigin = 'anonymous';
+      var settled = false;
+      function finish() {
+        if (settled) return;
+        settled = true;
+        if (!img.naturalWidth || !img.naturalHeight) reject(new Error('Gambar kosong'));
+        else resolve(img);
       }
-      img.src = target.url;
-      if (!img.complete || !img.naturalWidth) return { ok: false, reason: 'bg-not-cached' };
-      source = img;
-    } else {
-      return { ok: false, reason: 'unsupported' };
+      img.onload = function () {
+        if (typeof img.decode === 'function') img.decode().then(finish, finish);
+        else finish();
+      };
+      img.onerror = function () {
+        if (settled) return;
+        settled = true;
+        reject(new Error('Gambar gagal dimuat'));
+      };
+      img.src = url;
+    });
+  }
+
+  /** background-size -> { w, h } dalam px CSS, atau null bila tidak didukung. */
+  function parseBackgroundSize(value, areaW, areaH, nw, nh) {
+    var text = String(value === undefined || value === null || value === '' ? 'auto' : value).trim().toLowerCase();
+    if (!text || text === 'auto') return { w: nw, h: nh };
+    if (text === 'cover' || text === 'contain') {
+      var s = text === 'cover' ? Math.max(areaW / nw, areaH / nh) : Math.min(areaW / nw, areaH / nh);
+      return { w: nw * s, h: nh * s };
+    }
+    var parts = text.split(/\s+/);
+    if (parts.length > 2) return null;
+
+    function length(token, area) {
+      if (token === 'auto') return null;
+      var num;
+      if (/%$/.test(token)) num = area * parseFloat(token) / 100;
+      else if (/^[\d.]+px$/.test(token)) num = parseFloat(token);
+      else return undefined; // calc(), var(), em, rem: tidak didukung
+      return isFinite(num) && num >= 0 ? num : undefined;
     }
 
+    var w = length(parts[0], areaW);
+    var h = parts.length > 1 ? length(parts[1], areaH) : null;
+    if (w === undefined || h === undefined) return null;
+    var ratio = nw / nh;
+    if (w === null && h === null) return { w: nw, h: nh };
+    if (h === null) return { w: w, h: w / ratio };
+    if (w === null) return { w: h * ratio, h: h };
+    return { w: w, h: h };
+  }
+
+  /**
+   * Petakan titik viewport ke piksel natural gambar latar dengan mematuhi
+   * background-origin, -size, -position, dan -repeat. Mengembalikan null bila
+   * tata letak tidak dapat dipetakan, atau { inside: false } bila titik tidak
+   * tertutup ubin gambar (no-repeat) sehingga pemanggil harus memakai tangkapan
+   * viewport.
+   */
+  function mapPointToBackground(el, cs, img, clientX, clientY) {
+    var rect = el.getBoundingClientRect();
+    var bl = parseFloat(cs.borderLeftWidth) || 0;
+    var br = parseFloat(cs.borderRightWidth) || 0;
+    var bt = parseFloat(cs.borderTopWidth) || 0;
+    var bb = parseFloat(cs.borderBottomWidth) || 0;
+    var origin = String(cs.backgroundOrigin || 'padding-box').trim().toLowerCase();
+    var left = rect.left;
+    var top = rect.top;
+    var aw = rect.width;
+    var ah = rect.height;
+    if (origin !== 'border-box') {
+      left += bl;
+      top += bt;
+      aw -= bl + br;
+      ah -= bt + bb;
+      if (origin === 'content-box') {
+        var pl = parseFloat(cs.paddingLeft) || 0;
+        var pr = parseFloat(cs.paddingRight) || 0;
+        var pt = parseFloat(cs.paddingTop) || 0;
+        var pb = parseFloat(cs.paddingBottom) || 0;
+        left += pl;
+        top += pt;
+        aw -= pl + pr;
+        ah -= pt + pb;
+      }
+    }
+    if (!(aw > 0) || !(ah > 0)) return null;
+    var nw = img.naturalWidth;
+    var nh = img.naturalHeight;
+    if (!nw || !nh) return null;
+    var size = parseBackgroundSize(cs.backgroundSize, aw, ah, nw, nh);
+    if (!size || !(size.w > 0) || !(size.h > 0)) return null;
+    var pos = parsePosition(cs.backgroundPosition);
+    if (!pos) return null;
+    var repeat = String(cs.backgroundRepeat || 'repeat').trim().toLowerCase();
+    // space / round mengubah ukuran atau jarak ubin: serahkan ke tangkapan.
+    if (!/^(repeat|repeat-x|repeat-y|no-repeat)$/.test(repeat)) return null;
+
+    var px = clientX - (left + positionOffset(pos.x, aw, size.w));
+    var py = clientY - (top + positionOffset(pos.y, ah, size.h));
+    if (repeat !== 'no-repeat') {
+      if (repeat !== 'repeat-y') px = ((px % size.w) + size.w) % size.w;
+      if (repeat !== 'repeat-x') py = ((py % size.h) + size.h) % size.h;
+    }
+    var inside = px >= 0 && py >= 0 && px < size.w && py < size.h;
+    return {
+      x: clamp(Math.floor((px / size.w) * nw), 0, nw - 1),
+      y: clamp(Math.floor((py / size.h) * nh), 0, nh - 1),
+      inside: inside,
+      tileWidth: size.w,
+      tileHeight: size.h
+    };
+  }
+
+  /**
+   * Baca satu piksel sumber melalui kanvas 1x1: hanya piksel yang diklik yang
+   * disalin ke kanvas, bukan seluruh gambar (hemat memori untuk foto besar).
+   * Kanvas baru dibuat tiap kali karena kanvas yang pernah tainted tetap
+   * menolak pembacaan untuk gambar lain.
+   */
+  function readSourcePixel(source, sx, sy) {
+    var canvas = document.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = 1;
     var ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return { ok: false, reason: 'no-context' };
     try {
-      if (tag === 'CANVAS') {
-        // Gambar ulang kanvas sumber apa adanya.
-        ctx.drawImage(el, 0, 0);
-      } else if (target.kind === 'background') {
-        ctx.drawImage(source, 0, 0, w, h);
-      } else {
-        ctx.drawImage(source, 0, 0);
-      }
-      var data = ctx.getImageData(sx, sy, 1, 1).data;
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(source, sx, sy, 1, 1, 0, 0, 1, 1);
+      var data = ctx.getImageData(0, 0, 1, 1).data;
       var rgba = { r: data[0], g: data[1], b: data[2], a: Math.round((data[3] / 255) * 1000) / 1000 };
       var flat = rgba.a < 1 ? compositeOver(rgba, WHITE) : rgba;
       return { ok: true, hex: formatHex(flat), x: sx, y: sy };
@@ -1181,6 +1389,73 @@
       }
       return { ok: false, reason: 'read-failed' };
     }
+  }
+
+  /**
+   * Sampel piksel same-origin tanpa kuota tangkapan. Gambar latar dimuat dulu
+   * (img.decode()/onload) lalu dipetakan dengan background-size/-position/-repeat.
+   * Mengembalikan { ok: false, reason } bila CORS menolak ('tainted'), titik
+   * tidak tertutup gambar, atau tata letak tidak didukung — pemanggil lalu
+   * jatuh ke tangkapan viewport.
+   */
+  async function sampleSameOrigin(target, clientX, clientY) {
+    if (!target) return { ok: false, reason: 'no-image' };
+    var el = target.element || target;
+    var tag = el.tagName;
+    var sx;
+    var sy;
+
+    if (tag === 'IMG') {
+      var mapped = mapPointToImage(el, clientX, clientY);
+      if (!mapped) return { ok: false, reason: 'unmapped' };
+      if (!mapped.inside) return { ok: false, reason: 'outside-image' };
+      sx = mapped.x;
+      sy = mapped.y;
+    } else if (tag === 'CANVAS') {
+      var cr = el.getBoundingClientRect();
+      if (!cr.width || !cr.height || !el.width || !el.height) return { ok: false, reason: 'empty-canvas' };
+      sx = clamp(Math.floor(((clientX - cr.left) / cr.width) * el.width), 0, el.width - 1);
+      sy = clamp(Math.floor(((clientY - cr.top) / cr.height) * el.height), 0, el.height - 1);
+    } else if (tag === 'VIDEO') {
+      var vr = el.getBoundingClientRect();
+      if (!el.videoWidth || !el.videoHeight || !vr.width || !vr.height) return { ok: false, reason: 'video-not-ready' };
+      sx = clamp(Math.floor(((clientX - vr.left) / vr.width) * el.videoWidth), 0, el.videoWidth - 1);
+      sy = clamp(Math.floor(((clientY - vr.top) / vr.height) * el.videoHeight), 0, el.videoHeight - 1);
+    } else if (target.kind === 'background') {
+      var cs;
+      try {
+        cs = window.getComputedStyle(el);
+      } catch (err) {
+        return { ok: false, reason: 'no-style' };
+      }
+      // Beberapa layer latar: daftar computed size/position tidak dapat
+      // dipasangkan dengan aman ke url pertama.
+      if (((cs.backgroundImage || '').match(/url\(/gi) || []).length !== 1) {
+        return { ok: false, reason: 'multi-layer' };
+      }
+      var br = el.getBoundingClientRect();
+      if (!br.width || !br.height) return { ok: false, reason: 'empty-box' };
+      var crossOrigin = false;
+      try {
+        crossOrigin = /^https?:\/\//i.test(target.url) && new URL(target.url, document.baseURI).origin !== location.origin;
+      } catch (err) {
+        crossOrigin = false;
+      }
+      var img;
+      try {
+        img = await loadImage(target.url, crossOrigin);
+      } catch (err) {
+        return { ok: false, reason: 'bg-load-failed' };
+      }
+      var bg = mapPointToBackground(el, cs, img, clientX, clientY);
+      if (!bg) return { ok: false, reason: 'unmapped' };
+      if (!bg.inside) return { ok: false, reason: 'outside-image' };
+      return readSourcePixel(img, bg.x, bg.y);
+    } else {
+      return { ok: false, reason: 'unsupported' };
+    }
+
+    return readSourcePixel(el, sx, sy);
   }
 
   function dataUrlToBlob(dataUrl) {
@@ -1212,17 +1487,28 @@
     var bmp = await loadCaptureImage(dataUrl);
     var w = bmp.width || bmp.naturalWidth;
     var h = bmp.height || bmp.naturalHeight;
-    if (!w || !h) return { ok: false, error: 'Bitmap tangkapan kosong' };
-    var canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    var ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return { ok: false, error: 'Kanvas 2D tidak tersedia' };
-    ctx.drawImage(bmp, 0, 0);
-    if (bmp.close) bmp.close();
+    function release() {
+      if (bmp.close) bmp.close();
+    }
+    if (!w || !h) {
+      release();
+      return { ok: false, error: 'Bitmap tangkapan kosong' };
+    }
     var x = clamp(Math.floor((clientX / vw) * w), 0, w - 1);
     var y = clamp(Math.floor((clientY / vh) * h), 0, h - 1);
-    var d = ctx.getImageData(x, y, 1, 1).data;
+    // Kanvas 1x1: hanya piksel yang diklik yang disalin dari bitmap tangkapan.
+    var canvas = document.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = 1;
+    var ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      release();
+      return { ok: false, error: 'Kanvas 2D tidak tersedia' };
+    }
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(bmp, x, y, 1, 1, 0, 0, 1, 1);
+    release();
+    var d = ctx.getImageData(0, 0, 1, 1).data;
     var rgba = { r: d[0], g: d[1], b: d[2], a: Math.round((d[3] / 255) * 1000) / 1000 };
     var flat = rgba.a < 1 ? compositeOver(rgba, WHITE) : rgba;
     return { ok: true, hex: formatHex(flat), x: x, y: y, bitmapWidth: w, bitmapHeight: h };
@@ -1358,6 +1644,7 @@
   var prefsTimer = null;
   var eyeSession = 0;
   var captureSession = 0;
+  var pickSession = 0;
 
   function isBusy() {
     return state.busy !== null;
@@ -1583,6 +1870,8 @@
 
   function stopLiveDetection(silent) {
     state.picking = null;
+    // Batalkan sampling lokal yang masih menunggu gambar latar dimuat.
+    pickSession++;
     if (rafId) {
       cancelFrame(rafId);
       rafId = 0;
@@ -1596,6 +1885,18 @@
     if (!silent) notifyColorState();
   }
 
+  // Saat Detektor Warna mulai memilih, lepas sorotan mode salin (kotak +
+  // tooltip) walau kursor tidak bergerak, supaya UI itu tidak ikut tertangkap
+  // saat piksel dibaca.
+  function releaseCopyOverlay() {
+    try {
+      var api = window.__IC__;
+      if (api && typeof api.releaseOverlay === 'function') api.releaseOverlay();
+    } catch (err) {
+      // Modul salin tidak terpasang: abaikan.
+    }
+  }
+
   function startStyleLive() {
     ensureBuilt();
     if (!state.open) openPanel();
@@ -1604,6 +1905,7 @@
     state.liveMode = 'style';
     state.pinned = false;
     state.picking = 'style';
+    releaseCopyOverlay();
     document.documentElement.classList.add('ic-color-picking');
     scheduleSavePrefs();
     renderAll();
@@ -1619,6 +1921,7 @@
     state.liveMode = 'point';
     state.pinned = false;
     state.picking = 'point';
+    releaseCopyOverlay();
     document.documentElement.classList.add('ic-color-picking');
     scheduleSavePrefs();
     renderAll();
@@ -1644,6 +1947,7 @@
     stopLiveDetection(true);
     state.pinned = false;
     state.busy = 'eyedropper';
+    releaseCopyOverlay();
     var session = ++eyeSession;
     renderLiveControls();
     renderLens();
@@ -1708,13 +2012,16 @@
 
   async function pickPointAt(clientX, clientY, target) {
     var now = Date.now();
+    var pick = ++pickSession;
     var imageTarget = findImageTarget(target);
     var lensTarget = imageTarget
       ? (imageTarget.element || imageTarget)
       : (target && target.nodeType === 1 && !isExtensionNode(target) ? target : null);
     // Coba kanvas same-origin lebih dulu: instan & tidak memakan kuota tangkapan.
     if (imageTarget) {
-      var local = sampleSameOrigin(imageTarget, clientX, clientY);
+      // Gambar latar dapat perlu dimuat dulu, jadi hasilnya dibaca asinkron.
+      var local = await sampleSameOrigin(imageTarget, clientX, clientY);
+      if (pick !== pickSession) return { ok: false, error: 'cancelled' };
       if (local.ok) {
         selectColor({
           hex: local.hex,
@@ -1843,8 +2150,14 @@
   }
 
   function onDocClick(e) {
-    if (!state.open || state.collapsed || !state.picking || state.busy) return;
+    if (!state.open || state.collapsed || !state.picking) return;
     if (eventHitsOwnUi(e)) return;
+    if (state.busy) {
+      // Pembacaan piksel masih berjalan: klik di halaman ditelan agar tautan
+      // dan tombol halaman tidak ikut terpicu di tengah proses.
+      swallow(e);
+      return;
+    }
     swallow(e);
     if (!e.target || e.target.nodeType !== 1) return;
     if (state.picking === 'style') {
@@ -1861,7 +2174,9 @@
   }
 
   function onDocMouseDown(e) {
-    if (!state.open || state.collapsed || !state.picking || state.busy) return;
+    if (!state.open || state.collapsed || !state.picking) return;
+    // Selama memilih (termasuk saat tangkapan piksel masih berjalan) event
+    // pointer di halaman ditelan agar halaman tidak bereaksi.
     if (!eventHitsOwnUi(e)) swallow(e);
   }
 
@@ -1882,7 +2197,11 @@
       // Escape pada pipet native ditangani EyeDropper sebagai AbortError.
       if (state.busy === 'eyedropper') return;
       var inOwn = eventHitsOwnUi(e);
-      if (!inOwn || !isTextInput(e.target)) {
+      // e.target di-retarget ke host untuk event dari dalam Shadow DOM, sehingga
+      // input di dalam panel terbaca sebagai host. composedPath()[0] memberi node
+      // asli: Esc di dalam input panel mengosongkan input, bukan menutup panel.
+      var origin = e.composedPath && e.composedPath().length ? e.composedPath()[0] : e.target;
+      if (!inOwn || !isTextInput(origin)) {
         e.preventDefault();
         e.stopPropagation();
         if (state.busy === 'capture' || state.picking) {
@@ -2156,8 +2475,10 @@
     '}',
 
     /* --- Rel ringkas saat dilipat --- */
+    /* Sudut bawah: badge mode salin (kanan atas, top 14px) dan panel salin
+       (kanan, top 50px) menempati sudut kanan atas, jadi rel tidak boleh di sana. */
     '.icc-rail {',
-    '  position: fixed; top: 14px; right: 14px; display: inline-flex; align-items: center; gap: 7px;',
+    '  position: fixed; bottom: 14px; right: 14px; display: inline-flex; align-items: center; gap: 7px;',
     '  height: 28px; padding: 0 9px; background: #14130f; color: #efeae0; border: 1px solid #14130f;',
     '  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;',
     '  font-size: 9px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; pointer-events: auto;',
@@ -2251,7 +2572,10 @@
     host.setAttribute('data-ic-color-host', '');
     host.setAttribute('data-ic-ui', '1');
     host.style.cssText = 'all:initial;position:fixed;top:0;left:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
-    var shadow = host.attachShadow({ mode: 'open' });
+    // Shadow root tertutup: skrip halaman tidak dapat membaca atau memodifikasi
+    // UI ekstensi lewat host.shadowRoot (yang tetap null). Referensi shadow
+    // disimpan di els, yang privat di dalam closure ini.
+    var shadow = host.attachShadow({ mode: 'closed' });
     attachStyles(shadow);
 
     var root = document.createElement('div');
@@ -3082,6 +3406,7 @@
       var r = btn.getAttribute('data-role') || 'basis';
       stopLiveDetection(true);
       state.tab = 'live';
+      scheduleSavePrefs();
       selectColor({ hex: hex, role: r, source: ROLE_LABEL[r] || r }, { pin: true, record: r !== 'basis' });
       renderAll();
       setStatus('Memeriksa ' + hex + ' — klik nilai untuk menyalin');
@@ -3090,6 +3415,7 @@
       var item = state.history[Number(btn.getAttribute('data-idx'))];
       if (!item) return;
       state.tab = 'live';
+      scheduleSavePrefs();
       selectColor(item, { pin: true, record: false });
       renderAll();
       setStatus('Dimuat dari riwayat: ' + item.hex);
