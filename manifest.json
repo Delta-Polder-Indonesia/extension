@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "Inspect Copy - Inspektor Elemen",
+  "version": "2.1.0",
+  "description": "Salin selector, CSS, Tailwind, HTML, SVG & HEX/RGB dari elemen, plus Detektor Warna mandiri untuk palet situs dan piksel foto.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Toggle mode inspeksi (Alt+Shift+I) · Detektor Warna (Alt+Shift+C)"
+  },
+  "commands": {
+    "toggle-inspect": {
+      "suggested_key": {
+        "default": "Alt+Shift+I"
+      },
+      "description": "Aktifkan / nonaktifkan mode inspeksi elemen"
+    },
+    "toggle-color-panel": {
+      "suggested_key": {
+        "default": "Alt+Shift+C"
+      },
+      "description": "Buka / tutup Detektor Warna mandiri"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "content.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "minimum_chrome_version": "110"
+}

@@ -1,0 +1,582 @@
+/* Inspect Copy - content script stylesheet
+ * Gaya flat: border tipis, tanpa gradien, tanpa glow, tanpa bayangan berlebih.
+ * z-index maksimum 2147483647 pada seluruh elemen overlay.
+ * Highlighter, tooltip, toast, dan panel mode memakai pointer-events: none
+ * agar tidak mengganggu deteksi elemen di bawah kursor; hanya badge dan
+ * panel mode yang interaktif.
+ */
+
+html.ic-on,
+html.ic-on * {
+  cursor: crosshair !important;
+}
+
+html.ic-on [data-ic-ui],
+html.ic-on [data-ui],
+html.ic-on [data-ic-color-host],
+html.ic-on [data-ic-ui] *,
+html.ic-on [data-ui] * {
+  cursor: pointer !important;
+}
+
+/* Kursor silang saat Detektor Warna memilih elemen / titik foto.
+   Disertakan di sini karena background.js selalu memastikan content.css
+   terpasang sebelum menyuntikkan color-panel.js. */
+html.ic-color-picking,
+html.ic-color-picking * {
+  cursor: crosshair !important;
+}
+
+html.ic-color-picking [data-ic-ui],
+html.ic-color-picking [data-ui],
+html.ic-color-picking [data-ic-color-host] {
+  cursor: pointer !important;
+}
+
+/* --- Kotak sorotan ------------------------------------------------------ */
+.ic-box {
+  position: fixed !important;
+  top: 0 !important;
+  left: 0 !important;
+  /* Ukuran TIDAK dideklarasikan di sini: paint() di content.js menyetel
+     width/height inline dari getBoundingClientRect(). Deklarasi
+     `width/height` ber-!important akan mengalahkan inline style (CSS
+     Cascade L4) dan membuat kotak sorot tinggal 0x0 piksel.
+     Posisi memakai top/left 0 + transform: translate() dari paint(). */
+  box-sizing: border-box !important;
+  border: 1px solid #d8380f !important;
+  background: rgba(216, 56, 15, 0.07) !important;
+  outline: 1px solid rgba(255, 253, 247, 0.92) !important;
+  outline-offset: -2px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  pointer-events: none !important;
+  z-index: 2147483647 !important;
+  display: none;
+  transition: none !important;
+}
+
+.ic-box.is-visible {
+  display: block;
+}
+
+.ic-box.is-copied {
+  background: rgba(240, 192, 32, 0.3) !important;
+  border-color: #14130f !important;
+}
+
+/* --- Tooltip informasi elemen ------------------------------------------ */
+.ic-tip {
+  position: fixed !important;
+  top: 0 !important;
+  left: 0 !important;
+  max-width: 360px !important;
+  box-sizing: border-box !important;
+  margin: 0 !important;
+  padding: 5px 8px 6px !important;
+  background: #fffdf7 !important;
+  color: #14130f !important;
+  border: 1px solid #14130f !important;
+  border-left: 3px solid #d8380f !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  line-height: 1.45 !important;
+  letter-spacing: 0.01em !important;
+  pointer-events: none !important;
+  z-index: 2147483647 !important;
+  display: none;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+}
+
+.ic-tip.is-visible {
+  display: block;
+}
+
+.ic-tip-tag {
+  color: #14130f !important;
+}
+
+.ic-tip-size {
+  color: #14130f !important;
+  font-weight: 600 !important;
+  font-variant-numeric: tabular-nums !important;
+}
+
+.ic-tip-mode {
+  color: #d8380f !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.08em !important;
+}
+
+.ic-tip-sep {
+  color: #8a8474 !important;
+  padding: 0 5px !important;
+}
+
+/* --- Badge status + mode aktif ------------------------------------------ */
+.ic-badge {
+  position: fixed !important;
+  top: 14px !important;
+  right: 14px !important;
+  display: none !important;
+  align-items: center !important;
+  gap: 8px !important;
+  box-sizing: border-box !important;
+  height: 28px !important;
+  margin: 0 !important;
+  padding: 0 9px !important;
+  background: #14130f !important;
+  color: #efeae0 !important;
+  border: 1px solid #14130f !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+  font-size: 10px !important;
+  font-weight: 600 !important;
+  line-height: 1 !important;
+  letter-spacing: 0.12em !important;
+  text-transform: uppercase !important;
+  font-variant-numeric: tabular-nums !important;
+  cursor: pointer !important;
+  user-select: none !important;
+  z-index: 2147483647 !important;
+}
+
+.ic-badge.is-visible {
+  display: inline-flex !important;
+}
+
+.ic-badge:hover {
+  background: #24221c !important;
+}
+
+.ic-badge:focus-visible,
+.ic-mode:focus-visible,
+.ic-panel-foot button:focus-visible,
+.ic-tool-btn:focus-visible {
+  outline: 2px solid #f0c020 !important;
+  outline-offset: -2px !important;
+}
+
+.ic-dot {
+  width: 6px !important;
+  height: 6px !important;
+  background: #d8380f !important;
+  border-radius: 0 !important;
+  flex: none !important;
+}
+
+.ic-badge[aria-expanded="true"] .ic-dot {
+  background: #f0c020 !important;
+}
+
+.ic-badge-mode {
+  min-width: 26px !important;
+  color: #f0c020 !important;
+  border-left: 1px solid #46433a !important;
+  padding-left: 8px !important;
+  text-align: center !important;
+}
+
+.ic-badge-hint {
+  color: #a8a296 !important;
+  border-left: 1px solid #46433a !important;
+  padding-left: 8px !important;
+  font-size: 9px !important;
+  letter-spacing: 0.08em !important;
+}
+
+/* --- Lembar pemilih mode salinan ---------------------------------------- */
+.ic-panel {
+  position: fixed !important;
+  top: 50px !important;
+  right: 14px !important;
+  width: 284px !important;
+  max-height: calc(100vh - 64px) !important;
+  overflow-y: auto !important;
+  box-sizing: border-box !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  background: #fffdf7 !important;
+  color: #14130f !important;
+  border: 1px solid #14130f !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+  font-size: 11px !important;
+  line-height: 1.35 !important;
+  font-variant-numeric: tabular-nums !important;
+  z-index: 2147483647 !important;
+  display: none;
+}
+
+.ic-panel.is-visible {
+  display: block;
+}
+
+.ic-panel-head {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+  padding: 7px 10px !important;
+  background: #14130f !important;
+  color: #efeae0 !important;
+  border-bottom: 2px solid #d8380f !important;
+  font-size: 9px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.14em !important;
+  text-transform: uppercase !important;
+}
+
+.ic-panel-count {
+  color: #f0c020 !important;
+  letter-spacing: 0.08em !important;
+}
+
+/* --- Pembacaan target sebelum klik -------------------------------------- */
+.ic-target {
+  box-sizing: border-box !important;
+  margin: 0 !important;
+  padding: 8px 10px !important;
+  background: #efeae0 !important;
+  border-bottom: 1px solid #14130f !important;
+}
+
+.ic-target-top {
+  display: flex !important;
+  align-items: baseline !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+  margin-bottom: 3px !important;
+}
+
+.ic-target-label {
+  color: #6a6558 !important;
+  font-size: 8.5px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.14em !important;
+  text-transform: uppercase !important;
+}
+
+.ic-target-size {
+  color: #6a6558 !important;
+  font-size: 9.5px !important;
+}
+
+.ic-target.has-target .ic-target-size {
+  color: #d8380f !important;
+  font-weight: 600 !important;
+}
+
+.ic-target-name {
+  color: #6a6558 !important;
+  font-size: 10.5px !important;
+  font-weight: 500 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+}
+
+.ic-target.has-target .ic-target-name {
+  color: #14130f !important;
+}
+
+/* --- Daftar format salinan ---------------------------------------------- */
+.ic-mode-list {
+  display: block !important;
+}
+
+.ic-mode {
+  position: relative !important;
+  display: flex !important;
+  align-items: flex-start !important;
+  gap: 9px !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
+  margin: 0 !important;
+  padding: 7px 10px !important;
+  background: #fffdf7 !important;
+  color: #14130f !important;
+  border: 0 !important;
+  border-bottom: 1px solid rgba(20, 19, 15, 0.14) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  font-family: inherit !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  line-height: 1.3 !important;
+  text-align: left !important;
+  cursor: pointer !important;
+}
+
+.ic-mode:hover {
+  background: #efeae0 !important;
+}
+
+.ic-mode.is-active {
+  background: #d8380f !important;
+  color: #fffdf7 !important;
+  border-bottom-color: #b92d0a !important;
+}
+
+.ic-mode-key {
+  flex: none !important;
+  width: 15px !important;
+  height: 15px !important;
+  margin-top: 1px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  box-sizing: border-box !important;
+  border: 1px solid currentColor !important;
+  border-radius: 0 !important;
+  font-size: 9px !important;
+  font-weight: 600 !important;
+  line-height: 1 !important;
+  opacity: 0.7 !important;
+}
+
+.ic-mode.is-active .ic-mode-key {
+  opacity: 1 !important;
+}
+
+.ic-mode-text {
+  display: flex !important;
+  flex: 1 1 auto !important;
+  flex-direction: column !important;
+  gap: 2px !important;
+  min-width: 0 !important;
+}
+
+.ic-mode-name {
+  font-weight: 600 !important;
+  letter-spacing: 0.01em !important;
+}
+
+.ic-mode-desc {
+  font-size: 9px !important;
+  line-height: 1.35 !important;
+  letter-spacing: 0 !important;
+  color: #6a6558 !important;
+}
+
+.ic-mode.is-active .ic-mode-desc {
+  color: rgba(255, 253, 247, 0.88) !important;
+}
+
+.ic-mode-code {
+  flex: none !important;
+  margin-top: 1px !important;
+  color: #8a8474 !important;
+  font-size: 8.5px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.08em !important;
+}
+
+.ic-mode.is-active .ic-mode-code {
+  color: #f0c020 !important;
+}
+
+/* --- Baris aksi salin / selesai ----------------------------------------- */
+.ic-panel-foot {
+  display: flex !important;
+  border-bottom: 1px solid #14130f !important;
+}
+
+.ic-panel-foot button {
+  flex: 1 1 0 !important;
+  box-sizing: border-box !important;
+  min-height: 31px !important;
+  margin: 0 !important;
+  padding: 7px 9px !important;
+  background: #fffdf7 !important;
+  color: #14130f !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  font-family: inherit !important;
+  font-size: 9.5px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.08em !important;
+  text-transform: uppercase !important;
+  cursor: pointer !important;
+}
+
+.ic-panel-foot button + button {
+  border-left: 1px solid rgba(20, 19, 15, 0.18) !important;
+}
+
+.ic-panel-foot button:hover:not(:disabled) {
+  background: #efeae0 !important;
+}
+
+.ic-panel-foot .ic-btn-primary {
+  background: #14130f !important;
+  color: #efeae0 !important;
+}
+
+.ic-panel-foot .ic-btn-primary:hover:not(:disabled) {
+  background: #d8380f !important;
+  color: #fffdf7 !important;
+}
+
+.ic-panel-foot .ic-btn-primary:focus-visible {
+  outline-color: #f0c020 !important;
+}
+
+.ic-panel-foot button:disabled {
+  background: #efeae0 !important;
+  color: #a8a296 !important;
+  cursor: not-allowed !important;
+}
+
+/* --- Peluncur Detektor Warna (mandiri) ----------------------------------- */
+.ic-tool {
+  box-sizing: border-box !important;
+  margin: 0 !important;
+  padding: 7px 10px 9px !important;
+  background: #efeae0 !important;
+}
+
+.ic-tool-kicker {
+  margin-bottom: 5px !important;
+  color: #6a6558 !important;
+  font-size: 8.5px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.14em !important;
+  text-transform: uppercase !important;
+}
+
+.ic-tool-btn {
+  display: flex !important;
+  align-items: center !important;
+  gap: 9px !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
+  margin: 0 !important;
+  padding: 7px 8px !important;
+  background: #fffdf7 !important;
+  color: #14130f !important;
+  border: 1px solid #14130f !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  font-family: inherit !important;
+  text-align: left !important;
+  cursor: pointer !important;
+}
+
+.ic-tool-btn:hover {
+  background: #14130f !important;
+  color: #efeae0 !important;
+}
+
+.ic-tool-btn:hover .ic-tool-desc {
+  color: #a8a296 !important;
+}
+
+.ic-tool-btn:hover .ic-tool-key {
+  color: #f0c020 !important;
+  border-color: #46433a !important;
+}
+
+.ic-tool-btn:focus-visible {
+  outline-color: #d8380f !important;
+  outline-offset: 1px !important;
+}
+
+.ic-tool-swatches {
+  flex: none !important;
+  display: grid !important;
+  grid-template-columns: 6px 6px !important;
+  grid-template-rows: 6px 6px !important;
+  gap: 1px !important;
+  padding: 2px !important;
+  box-sizing: content-box !important;
+  border: 1px solid currentColor !important;
+}
+
+.ic-tool-swatches span {
+  display: block !important;
+  width: 6px !important;
+  height: 6px !important;
+}
+
+.ic-tool-text {
+  display: flex !important;
+  flex: 1 1 auto !important;
+  flex-direction: column !important;
+  gap: 1px !important;
+  min-width: 0 !important;
+}
+
+.ic-tool-name {
+  font-size: 10.5px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.02em !important;
+}
+
+.ic-tool-desc {
+  font-size: 8.5px !important;
+  color: #6a6558 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+}
+
+.ic-tool-key {
+  flex: none !important;
+  padding: 2px 4px !important;
+  background: transparent !important;
+  color: #6a6558 !important;
+  border: 1px solid rgba(20, 19, 15, 0.24) !important;
+  border-radius: 0 !important;
+  font-family: inherit !important;
+  font-size: 8px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.02em !important;
+  white-space: nowrap !important;
+}
+
+/* --- Toast salin --------------------------------------------------------- */
+.ic-toast {
+  position: fixed !important;
+  left: 50% !important;
+  bottom: 28px !important;
+  transform: translate(-50%, 0) !important;
+  display: none !important;
+  box-sizing: border-box !important;
+  max-width: calc(100vw - 32px) !important;
+  margin: 0 !important;
+  padding: 9px 14px !important;
+  background: #14130f !important;
+  color: #efeae0 !important;
+  border: 1px solid #14130f !important;
+  border-left: 3px solid #d8380f !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  line-height: 1.35 !important;
+  letter-spacing: 0.03em !important;
+  pointer-events: none !important;
+  z-index: 2147483647 !important;
+  opacity: 0 !important;
+}
+
+.ic-toast.is-visible {
+  display: block !important;
+  opacity: 1 !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ic-toast {
+    transition: none !important;
+  }
+}
