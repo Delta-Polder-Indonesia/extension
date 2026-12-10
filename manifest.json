@@ -3,6 +3,12 @@
   "name": "Inspect Copy - Inspektor Elemen",
   "version": "2.1.0",
   "description": "Salin selector, CSS, Tailwind, HTML, SVG & HEX/RGB dari elemen, plus Detektor Warna mandiri untuk palet situs dan piksel foto.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": [
     "activeTab",
     "scripting",
@@ -12,6 +18,11 @@
     "service_worker": "background.js"
   },
   "action": {
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png"
+    },
     "default_title": "Buka panel Inspeksi Tools (Alt+Shift+I) · Detektor Warna (Alt+Shift+C)"
   },
   "commands": {
