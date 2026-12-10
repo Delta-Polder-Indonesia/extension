@@ -1,6 +1,7 @@
 /* Inspect Copy - service worker (Manifest V3)
- * Menangani pintasan Alt+Shift+I (mode salin), Alt+Shift+C (Detektor Warna
- * mandiri), klik ikon toolbar, tangkapan piksel PNG, dan badge toolbar.
+ * Menangani pintasan Alt+Shift+I (panel utama Inspeksi Tools), Alt+Shift+C
+ * (Detektor Warna mandiri), klik ikon toolbar, tangkapan piksel PNG, dan
+ * badge toolbar.
  *
  * Status TIDAK disimpan di Map: content.js dan color-panel.js adalah sumber
  * kebenaran (ditanya ulang), karena service worker MV3 bisa berhenti saat idle.
@@ -51,7 +52,7 @@ async function ask(tabId, message) {
 async function queryState(tabId) {
   const reply = await ask(tabId, { type: 'IC_QUERY' });
   if (!reply) return null;
-  return { active: !!reply.active, mode: reply.mode };
+  return { active: !!reply.active, mode: reply.mode, panel: !!reply.panel };
 }
 
 async function queryColorState(tabId) {
@@ -60,11 +61,16 @@ async function queryColorState(tabId) {
   return { open: !!reply.open, busy: !!reply.busy };
 }
 
-// Prioritas badge: mode salin aktif > Detektor Warna (sedang memilih / terbuka) > kosong.
+// Prioritas badge: mode salin aktif > panel utama terbuka > Detektor Warna
+// (sedang memilih / terbuka) > kosong.
 async function paintBadge(tabId, current, colorCurrent) {
   const inspect = current === undefined ? await queryState(tabId) : current;
   if (inspect && inspect.active) {
     await setBadge(tabId, MODE_BADGE[inspect.mode] || MODE_BADGE.lengkap, '#D8380F');
+    return;
+  }
+  if (inspect && inspect.panel) {
+    await setBadge(tabId, 'IC', '#14130F');
     return;
   }
   const color = colorCurrent === undefined ? await queryColorState(tabId) : colorCurrent;
@@ -103,6 +109,12 @@ async function ensureColorPanel(tabId) {
   return current;
 }
 
+/**
+ * Buka/tutup panel utama (kartu INSPEKSI TOOLS) di tab. Mode salin baru
+ * menyala saat tombol "Mulai periksa" di dalam panel diklik.
+ * @param {number | undefined} tabId
+ * @param {string | undefined} url
+ */
 async function toggle(tabId, url) {
   if (!tabId) return;
 
@@ -131,14 +143,14 @@ async function runToggle(tabId) {
   }
 
   // 2. Kirim aksi yang berlawanan dengan status aktual.
-  const next = !current.active;
-  const reply = await ask(tabId, { type: 'IC_TOGGLE', active: next });
+  const next = !current.panel;
+  const reply = await ask(tabId, { type: 'IC_TOGGLE', open: next });
   if (!reply) {
     await setBadge(tabId, BADGE_OFF, '#00000000');
     return;
   }
 
-  await paintBadge(tabId, { active: !!reply.active, mode: reply.mode });
+  await paintBadge(tabId, { active: !!reply.active, mode: reply.mode, panel: !!reply.panel });
 }
 
 /**
@@ -235,7 +247,7 @@ chrome.commands.onCommand.addListener((command, tab) => {
   }
 });
 
-// Klik ikon toolbar tetap sakelar cepat mode salin.
+// Klik ikon toolbar membuka/menutup panel utama.
 chrome.action.onClicked.addListener((tab) => {
   toggle(tab && tab.id, tab && tab.url);
 });
@@ -250,12 +262,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const tabUrl = (sender.tab && sender.tab.url) || sender.url;
 
   if (msg.type === 'IC_STATE') {
-    paintBadge(tabId, { active: !!msg.active, mode: msg.mode });
+    paintBadge(tabId, { active: !!msg.active, mode: msg.mode, panel: !!msg.panel });
     return;
   }
 
   if (msg.type === 'IC_MODE') {
-    paintBadge(tabId, { active: true, mode: msg.mode });
+    paintBadge(tabId, { active: !!msg.active, mode: msg.mode, panel: !!msg.panel });
     return;
   }
 

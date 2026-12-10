@@ -12,14 +12,14 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "Toggle mode inspeksi (Alt+Shift+I) · Detektor Warna (Alt+Shift+C)"
+    "default_title": "Buka panel Inspeksi Tools (Alt+Shift+I) · Detektor Warna (Alt+Shift+C)"
   },
   "commands": {
     "toggle-inspect": {
       "suggested_key": {
         "default": "Alt+Shift+I"
       },
-      "description": "Aktifkan / nonaktifkan mode inspeksi elemen"
+      "description": "Buka / tutup panel Inspeksi Tools"
     },
     "toggle-color-panel": {
       "suggested_key": {

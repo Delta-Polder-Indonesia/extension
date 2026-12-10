@@ -248,3 +248,264 @@ test('sorotan mode salin dilepas selama Detektor Warna memilih', () => {
   assert.ok(box.classList.contains('is-visible'));
   assert.ok(tip.classList.contains('is-visible'));
 });
+
+/* ------------------------------------------------- panel INSPEKSI TOOLS */
+
+/** Salin nilai lintas-realm (vm) agar bisa dibandingkan dengan deepEqual. */
+function plain(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+/** Klik tombol stub: panggil semua listener 'click' yang terpasang. */
+function click(el) {
+  const list = el.listeners.click || [];
+  assert.ok(list.length, 'tombol tidak punya listener klik');
+  const ev = makeEvent('click', { target: el });
+  for (const entry of list) entry.fn(ev);
+  return ev;
+}
+
+test('tombol "Mulai periksa" menyalakan mode dan menutup panel otomatis', () => {
+  const { document, hooks } = loadContent();
+  const panel = document.querySelector('.ic-panel');
+  const start = document.querySelector('.ic-start');
+  const label = document.querySelector('.ic-start-label');
+  assert.equal(label.textContent, 'Mulai periksa');
+
+  click(start);
+  assert.equal(hooks.isPanelOpen(), false);
+  assert.equal(hooks.isActive(), true);
+  assert.ok(document.documentElement.classList.contains('ic-on'));
+  assert.ok(!panel.classList.contains('is-visible'));
+  assert.equal(label.textContent, 'Hentikan periksa');
+  assert.ok(start.classList.contains('is-running'));
+
+  // Saat mode menyala, tombol yang sama berfungsi sebagai "Hentikan periksa".
+  hooks.openPanel();
+  assert.ok(panel.classList.contains('is-visible'));
+  click(start);
+  assert.equal(hooks.isActive(), false);
+  assert.equal(hooks.isPanelOpen(), true);
+  assert.equal(label.textContent, 'Mulai periksa');
+  assert.ok(!start.classList.contains('is-running'));
+});
+
+test('Alt+Shift+I membuka dan menutup panel tanpa menyalakan mode', () => {
+  const { document, hooks } = loadContent();
+  const panel = document.querySelector('.ic-panel');
+  const key = (props) => document.dispatch('keydown', makeEvent('keydown', props));
+
+  key({ key: 'I', code: 'KeyI', altKey: true, shiftKey: true });
+  assert.equal(hooks.isPanelOpen(), true);
+  assert.equal(hooks.isActive(), false);
+  assert.ok(panel.classList.contains('is-visible'));
+
+  key({ key: 'I', code: 'KeyI', altKey: true, shiftKey: true });
+  assert.equal(hooks.isPanelOpen(), false);
+  assert.equal(hooks.isActive(), false);
+  assert.ok(!panel.classList.contains('is-visible'));
+});
+
+test('Escape menghentikan mode; saat mode mati Escape menutup panel', () => {
+  const { document, hooks, api } = loadContent();
+  const key = () => document.dispatch('keydown', makeEvent('keydown', { key: 'Escape' }));
+
+  hooks.openPanel();
+  key();
+  assert.equal(hooks.isPanelOpen(), false);
+  assert.equal(hooks.isActive(), false);
+
+  api.activate();
+  hooks.openPanel();
+  key();
+  assert.equal(hooks.isActive(), false);
+  // Berhenti tidak menutup panel: tombol utama di panel dipakai untuk berhenti.
+  assert.equal(hooks.isPanelOpen(), true);
+});
+
+test('segmented control memilih mode dan toggle membungkus CSS dengan selector', () => {
+  const { document, hooks, api } = loadContent();
+  const seg = document.querySelectorAll('.ic-seg-btn');
+  assert.deepEqual(seg.map((b) => b.textContent), ['All', 'Tailwind', 'CSS', 'HTML', 'Asset']);
+  const sw = document.querySelector('.ic-switch');
+  const el = document.createElement('div');
+  document.body.appendChild(el);
+
+  assert.equal(hooks.getWrapSelector(), true);
+  assert.equal(sw.getAttribute('aria-checked'), 'true');
+  assert.match(hooks.cssRule(el), /^body > div \{\n {2}display: block;/);
+
+  click(sw);
+  assert.equal(hooks.getWrapSelector(), false);
+  assert.equal(sw.getAttribute('aria-checked'), 'false');
+  const plain = hooks.cssRule(el);
+  assert.ok(!plain.includes('{'));
+  assert.match(plain, /^display: block;/);
+
+  click(seg[2]);
+  assert.equal(api.getMode(), 'css');
+  assert.equal(seg[2].getAttribute('aria-checked'), 'true');
+  assert.equal(seg[0].getAttribute('aria-checked'), 'false');
+  assert.ok(seg[2].classList.contains('is-active'));
+  assert.ok(!seg[0].classList.contains('is-active'));
+
+  // Tombol 1-5 mengikuti urutan segmented control (hanya saat mode menyala).
+  api.activate();
+  document.dispatch('keydown', makeEvent('keydown', { key: '2', target: el }));
+  assert.equal(api.getMode(), 'tailwind');
+});
+
+/* ------------------------------------------------------- kartu hover */
+
+test('kartu hover merangkum CSS ke tiga bagian dan melewati nilai bawaan', () => {
+  const { hooks, document } = loadContent();
+  const el = document.createElement('div');
+  document.body.appendChild(el);
+  el.computed = {
+    display: 'flex',
+    boxSizing: 'border-box',
+    paddingTop: '8px',
+    paddingRight: '0px',
+    paddingBottom: '8px',
+    paddingLeft: '8px',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    fontFamily: '"Mona Sans VF", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    fontSize: '14px',
+    lineHeight: '1.5',
+    color: 'rgb(240, 246, 252)',
+    backgroundColor: 'rgb(21, 27, 35)',
+    borderTopWidth: '1.25px',
+    borderRightWidth: '1.25px',
+    borderBottomWidth: '1.25px',
+    borderLeftWidth: '1.25px',
+    borderTopStyle: 'solid',
+    borderRightStyle: 'solid',
+    borderBottomStyle: 'solid',
+    borderLeftStyle: 'solid',
+    borderTopColor: 'rgb(61, 68, 77)',
+    borderRightColor: 'rgb(61, 68, 77)',
+    borderBottomColor: 'rgb(61, 68, 77)',
+    borderLeftColor: 'rgb(61, 68, 77)',
+    borderRadius: '6px 6px 0px 0px'
+  };
+
+  const sections = hooks.tipSections(el);
+  assert.deepEqual(plain(sections.map((s) => s.label)), ['TATA LETAK', 'TIPOGRAFI', 'KOTAK & EFEK']);
+  const rows = (i) => plain(sections[i].rows.map((r) => r.name + ': ' + r.value));
+  assert.deepEqual(rows(0), [
+    'display: flex',
+    'box-sizing: border-box',
+    'padding: 8px 0px 8px 8px',
+    'justify-content: space-between',
+    'align-items: center'
+  ]);
+  assert.deepEqual(rows(1), [
+    'font-family: "Mona Sans VF", -apple-system, …',
+    'font-size: 14px',
+    'line-height: 1.5',
+    'color: #f0f6fc'
+  ]);
+  assert.deepEqual(rows(2), [
+    'background-color: #151b23',
+    'border: 1.25px solid #3d444d',
+    'border-radius: 6px 6px 0px 0px'
+  ]);
+  // Warna membawa swatch; nilai teks tidak.
+  assert.equal(sections[1].rows[3].swatch, 'rgb(240, 246, 252)');
+  assert.equal(sections[0].rows[0].swatch, null);
+
+  // Elemen bawaan: hanya properti yang informatif.
+  const bare = document.createElement('span');
+  document.body.appendChild(bare);
+  const base = hooks.tipSections(bare);
+  assert.deepEqual(plain(base[0].rows.map((r) => r.name)), ['display']);
+  assert.deepEqual(plain(base[1].rows.map((r) => r.name)), ['font-family', 'font-size', 'line-height', 'color']);
+  assert.deepEqual(plain(base[2].rows), []);
+});
+
+test('kartu hover muncul saat hover dan disembunyikan selama panel terbuka', () => {
+  const { document, hooks, api } = loadContent();
+  const tip = document.querySelector('.ic-tip');
+  const page = document.createElement('div');
+  page.rect = { left: 10, top: 20, width: 100, height: 50 };
+  const other = document.createElement('p');
+  document.body.appendChild(page);
+  document.body.appendChild(other);
+  const hover = (el) => document.dispatch('pointermove', makeEvent('pointermove', { target: el }));
+
+  api.activate();
+  hover(page);
+  assert.ok(tip.classList.contains('is-visible'));
+  assert.equal(document.querySelector('.ic-tip-tag').textContent, 'div');
+  assert.equal(document.querySelector('.ic-tip-size').textContent, '100 × 50');
+  assert.equal(
+    document.querySelector('.ic-tip-foot').textContent,
+    'Klik: salin All · T: Tailwind · P: sematkan · Esc: berhenti'
+  );
+
+  hooks.openPanel();
+  assert.ok(!tip.classList.contains('is-visible'));
+  hover(other);
+  assert.ok(!tip.classList.contains('is-visible'));
+
+  // Menutup panel menampilkan lagi kartu untuk elemen yang sedang disorot.
+  hooks.togglePanel();
+  assert.ok(tip.classList.contains('is-visible'));
+  assert.equal(document.querySelector('.ic-tip-tag').textContent, 'p');
+});
+
+test('P menyematkan kartu; T dan C mengganti mode salinan', () => {
+  const { document, hooks, api } = loadContent();
+  const page = document.createElement('div');
+  const other = document.createElement('p');
+  document.body.appendChild(page);
+  document.body.appendChild(other);
+  const foot = document.querySelector('.ic-tip-foot');
+  const tag = document.querySelector('.ic-tip-tag');
+  const key = (k) => document.dispatch('keydown', makeEvent('keydown', { key: k, target: page }));
+  const hover = (el) => document.dispatch('pointermove', makeEvent('pointermove', { target: el }));
+
+  api.activate();
+  hover(page);
+  key('p');
+  assert.equal(hooks.isPinned(), true);
+  assert.match(foot.textContent, /P: lepas sematan/);
+  hover(other);
+  assert.equal(tag.textContent, 'div');
+
+  key('t');
+  assert.equal(api.getMode(), 'tailwind');
+  assert.equal(foot.textContent, 'Klik: salin Tailwind · C: CSS · P: lepas sematan · Esc: berhenti');
+  key('c');
+  assert.equal(api.getMode(), 'css');
+  assert.equal(foot.textContent, 'Klik: salin CSS · T: Tailwind · P: lepas sematan · Esc: berhenti');
+
+  key('p');
+  assert.equal(hooks.isPinned(), false);
+  hover(other);
+  assert.equal(tag.textContent, 'p');
+});
+
+test('pesan IC_TOGGLE membuka panel dan IC_QUERY melaporkan status panel', () => {
+  let listener = null;
+  const chrome = {
+    runtime: {
+      onMessage: { addListener(fn) { listener = fn; } },
+      sendMessage() {}
+    }
+  };
+  const { hooks } = loadContent({ chrome });
+  const send = (msg) => {
+    let reply;
+    listener(msg, {}, (r) => { reply = r; });
+    return JSON.parse(JSON.stringify(reply));
+  };
+
+  assert.deepEqual(send({ type: 'IC_QUERY' }), { ok: true, active: false, mode: 'lengkap', panel: false });
+  assert.deepEqual(send({ type: 'IC_TOGGLE', open: true }), { ok: true, active: false, mode: 'lengkap', panel: true });
+  assert.equal(hooks.isPanelOpen(), true);
+  assert.equal(hooks.isActive(), false);
+  assert.deepEqual(send({ type: 'IC_TOGGLE', open: false }), { ok: true, active: false, mode: 'lengkap', panel: false });
+  assert.equal(hooks.isPanelOpen(), false);
+});
