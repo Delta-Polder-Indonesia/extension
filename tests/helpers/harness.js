@@ -1127,6 +1127,8 @@ function loadColorPanel(options) {
 
 function makeClock(start) {
   let now = start;
+  let timerSeq = 0;
+  const timers = new Map();
   class FakeDate extends Date {
     static now() {
       return now;
@@ -1134,11 +1136,33 @@ function makeClock(start) {
   }
   return {
     Date: FakeDate,
+    // Timer virtual: hanya berjalan saat penguji memajukan jam.
+    setTimeout(fn, ms, ...args) {
+      const id = ++timerSeq;
+      timers.set(id, { at: now + (Number(ms) || 0), id, fn, args });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
     advance(ms) {
       now += ms;
+      for (;;) {
+        let next = null;
+        for (const timer of timers.values()) {
+          if (timer.at > now) continue;
+          if (!next || timer.at < next.at || (timer.at === next.at && timer.id < next.id)) next = timer;
+        }
+        if (!next) break;
+        timers.delete(next.id);
+        next.fn(...next.args);
+      }
     },
     now() {
       return now;
+    },
+    pendingTimers() {
+      return timers.size;
     }
   };
 }
@@ -1147,15 +1171,48 @@ function makeClock(start) {
 function loadBackground(options) {
   const opts = options || {};
   const clock = makeClock(opts.start || 1000000);
-  const calls = { sendMessage: [], capture: [], badge: [], tabsGet: [], injected: [] };
+  const calls = { sendMessage: [], capture: [], badge: [], tabsGet: [], windowsGet: [], injected: [] };
   const listeners = {};
-  const state = { active: opts.active !== false, getRejects: false, captureResult: 'data:image/png;base64,AAAA' };
+  const state = {
+    active: opts.active !== false,
+    getRejects: false,
+    captureResult: 'data:image/png;base64,AAAA',
+    // Jendela tab: difokuskan dan ada secara bawaan.
+    focused: opts.focused !== false,
+    windowRejects: false,
+    windowId: 1,
+    // URL tab yang dilaporkan tabs.get (undefined = tidak diketahui).
+    tabUrl: undefined,
+    // Urutan hasil tabs.get; entri Error berarti tab sudah tidak ada.
+    tabsSequence: [],
+    // Dipanggil saat tangkapan berjalan (mis. tab berganti di tengah proses).
+    onCapture: null,
+    capturePending: false,
+    captureRejects: false,
+    badgeDelay: undefined,
+    // Status tiruan content.js / color-panel.js di tab.
+    contentInstalled: opts.contentInstalled !== false,
+    colorInstalled: opts.colorInstalled !== false,
+    inspectActive: false,
+    mode: 'lengkap',
+    panel: false,
+    colorOpen: false,
+    colorBusy: false
+  };
 
+  // Balasan content script mengikuti status saat ini, seperti content.js dan
+  // color-panel.js: IC_QUERY mengembalikan status aktual, IC_TOGGLE mengubahnya.
   function replyFor(msg) {
-    if (msg.type === 'IC_QUERY') return { active: false, mode: 'lengkap', panel: false };
-    if (msg.type === 'IC_TOGGLE') return { ok: true, active: false, mode: 'lengkap', panel: !!msg.open };
-    if (msg.type === 'IC_COLOR_QUERY') return { ok: true, open: false, busy: false };
-    if (msg.type === 'IC_COLOR_TOGGLE') return { ok: true, open: !!msg.open, busy: false };
+    if (msg.type === 'IC_QUERY') return { ok: true, active: state.inspectActive, mode: state.mode, panel: state.panel };
+    if (msg.type === 'IC_TOGGLE') {
+      state.panel = !!msg.open;
+      return { ok: true, active: state.inspectActive, mode: state.mode, panel: state.panel };
+    }
+    if (msg.type === 'IC_COLOR_QUERY') return { ok: true, open: state.colorOpen, busy: state.colorBusy };
+    if (msg.type === 'IC_COLOR_TOGGLE') {
+      state.colorOpen = typeof msg.open === 'boolean' ? msg.open : !state.colorOpen;
+      return { ok: true, open: state.colorOpen, busy: state.colorBusy };
+    }
     return null;
   }
 
@@ -1183,19 +1240,39 @@ function loadBackground(options) {
     tabs: {
       sendMessage(tabId, msg) {
         calls.sendMessage.push(msg);
+        const color = typeof msg.type === 'string' && msg.type.indexOf('IC_COLOR_') === 0;
+        // Tanpa content script yang terpasang, pesan ditolak seperti di Chrome.
+        if (color ? !state.colorInstalled : !state.contentInstalled) {
+          return Promise.reject(new Error('Could not establish connection. Receiving end does not exist.'));
+        }
         return Promise.resolve(replyFor(msg));
       },
       get(tabId) {
         calls.tabsGet.push(tabId);
+        if (state.tabsSequence.length) {
+          const next = state.tabsSequence.shift();
+          if (next instanceof Error) return Promise.reject(next);
+          return Promise.resolve(Object.assign({ id: tabId }, next));
+        }
         if (state.getRejects) return Promise.reject(new Error('No tab with id'));
-        return Promise.resolve({ id: tabId, active: state.active });
+        return Promise.resolve({ id: tabId, active: state.active, windowId: state.windowId, url: state.tabUrl });
       },
       captureVisibleTab(windowId, captureOpts) {
         calls.capture.push({ windowId, options: captureOpts });
+        if (state.onCapture) state.onCapture();
+        if (state.capturePending) return new Promise(() => {});
+        if (state.captureRejects) return Promise.reject(new Error('Capture failed'));
         return Promise.resolve(state.captureResult);
       },
       onRemoved: { addListener(fn) { listeners.removed = fn; } },
       onUpdated: { addListener(fn) { listeners.updated = fn; } }
+    },
+    windows: {
+      get(windowId) {
+        calls.windowsGet.push(windowId);
+        if (state.windowRejects) return Promise.reject(new Error('No window with id'));
+        return Promise.resolve({ id: windowId, focused: state.focused });
+      }
     },
     commands: {
       onCommand: { addListener(fn) { listeners.command = fn; } }
@@ -1203,6 +1280,8 @@ function loadBackground(options) {
     scripting: {
       executeScript(o) {
         calls.injected.push(o.files);
+        if (o.files.indexOf('content.js') >= 0) state.contentInstalled = true;
+        if (o.files.indexOf('color-panel.js') >= 0) state.colorInstalled = true;
         return Promise.resolve();
       },
       insertCSS() {
@@ -1211,7 +1290,13 @@ function loadBackground(options) {
     }
   };
 
-  const sandbox = vm.createContext({ chrome, console, setTimeout, clearTimeout, Date: clock.Date });
+  const sandbox = vm.createContext({
+    chrome,
+    console,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    Date: clock.Date
+  });
   sandbox.globalThis = sandbox;
   sandbox.__IC_TEST__ = true;
   runScript(sandbox, 'background.js');
