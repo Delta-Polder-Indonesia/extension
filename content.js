@@ -1,7 +1,7 @@
 /* Inspect Copy - content script (Manifest V3)
  *
  * Mode inspeksi klik-untuk-menyalin:
- *   1. Panel   -> kartu INSPEKSI TOOLS (ikon toolbar / Alt+Shift+I, atau badge):
+ *   1. Panel   -> kartu INSPEKSI TOOLS (ikon toolbar / Alt+Shift+I):
  *                 format salinan, toggle "Bungkus dalam selector", Detektor Warna.
  *                 Kepala kartu bisa diseret untuk memindahkan panel.
  *   2. Mulai   -> tombol "Mulai periksa" menyalakan mode inspeksi dan menutup
@@ -123,20 +123,9 @@
   var tipBody = child(tip, 'ic-tip-body');
   var tipFoot = child(tip, 'ic-tip-foot');
 
-  var badge = make('ic-badge');
-  badge.setAttribute('role', 'button');
-  badge.setAttribute('tabindex', '0');
-  badge.setAttribute('aria-expanded', 'false');
-  badge.setAttribute('aria-controls', 'ic-copy-panel');
-  badge.setAttribute('aria-keyshortcuts', 'Alt+Shift+I');
-  badge.setAttribute('title', 'Buka panel Inspeksi Tools (klik / Enter)');
-  child(badge, 'ic-dot', 'span');
-  child(badge, 'ic-badge-state', 'span', 'INSPEKSI: ON');
-  var badgeMode = child(badge, 'ic-badge-mode', 'span');
-  child(badge, 'ic-badge-hint', 'span', 'ESC');
-
-  // Panel utama: kartu INSPEKSI TOOLS. Dibuka lewat ikon toolbar / Alt+Shift+I
-  // atau badge; tombol "Mulai periksa" menyalakan mode dan menutup kartu ini.
+  // Panel utama: kartu INSPEKSI TOOLS. Dibuka lewat ikon toolbar / Alt+Shift+I;
+  // tombol "Mulai periksa" menyalakan mode dan menutup kartu ini. Status mode
+  // hanya tampil di ikon ekstensi (badge toolbar), bukan di halaman.
   var panel = make('ic-panel');
   panel.id = 'ic-copy-panel';
   panel.setAttribute('role', 'dialog');
@@ -265,7 +254,6 @@
   var host = document.documentElement;
   host.appendChild(box);
   host.appendChild(tip);
-  host.appendChild(badge);
   host.appendChild(panel);
   host.appendChild(toast);
 
@@ -1737,9 +1725,6 @@
   }
 
   function syncModeUI() {
-    var info = modeInfo(mode);
-    badgeMode.textContent = info.badge;
-    badge.setAttribute('title', 'Mode ' + info.label + ' (' + info.badge + ') — klik untuk membuka panel');
     for (var i = 0; i < modeButtons.length; i++) {
       var on = modeButtons[i].getAttribute('data-mode') === mode;
       if (on) {
@@ -1766,7 +1751,6 @@
   function openPanel() {
     panelOpen = true;
     panel.classList.add('is-visible');
-    badge.setAttribute('aria-expanded', 'true');
     tip.classList.remove('is-visible');
     reclampPanel();
     notifyState();
@@ -1778,7 +1762,6 @@
     endDrag();
     colorOpenToken++;
     panel.classList.remove('is-visible');
-    badge.setAttribute('aria-expanded', 'false');
     notifyState();
   }
 
@@ -1961,7 +1944,6 @@
     cancelPendingFrames();
     document.documentElement.classList.add('ic-on');
     box.classList.remove('is-copied');
-    badge.classList.add('is-visible');
     syncModeUI();
     syncPanelUI();
     notifyState();
@@ -1974,7 +1956,6 @@
     active = false;
     hideOverlay();
     document.documentElement.classList.remove('ic-on');
-    badge.classList.remove('is-visible');
     toast.classList.remove('is-visible');
     window.clearTimeout(copiedTimer);
     window.clearTimeout(toastTimer);
@@ -2021,7 +2002,7 @@
 
   function onClick(e) {
     if (!active || colorPicking()) return;
-    if (isUiNode(e.target)) return; // badge dan panel menangani kliknya sendiri.
+    if (isUiNode(e.target)) return; // panel menangani kliknya sendiri.
 
     e.preventDefault();
     e.stopPropagation();
@@ -2129,23 +2110,6 @@
     reclampPanel();
   }
 
-  function onBadgeClick(e) {
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
-    togglePanel();
-  }
-
-  function onBadgeKeyDown(e) {
-    if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown') {
-      onBadgeClick(e);
-      if (panelOpen) {
-        var current = panel.querySelector('.ic-seg-btn.is-active');
-        if (current) current.focus();
-      }
-    }
-  }
-
   // Navigasi panah di dalam radiogroup mode (roving tabindex).
   function onModeListKeyDown(e) {
     var idx = -1;
@@ -2180,8 +2144,6 @@
   cardHead.addEventListener('pointerup', onHeadPointerUp);
   cardHead.addEventListener('pointercancel', onHeadPointerUp);
   cardHead.addEventListener('lostpointercapture', onHeadPointerUp);
-  badge.addEventListener('click', onBadgeClick);
-  badge.addEventListener('keydown', onBadgeKeyDown);
   modeList.addEventListener('keydown', onModeListKeyDown);
 
   // Pesan dari service worker (klik ikon toolbar / pintasan keyboard).

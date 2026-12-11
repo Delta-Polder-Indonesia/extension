@@ -2576,8 +2576,8 @@
     '}',
 
     /* --- Rel ringkas saat dilipat --- */
-    /* Sudut bawah: badge mode salin (kanan atas, top 14px) dan panel salin
-       (kanan, top 50px) menempati sudut kanan atas, jadi rel tidak boleh di sana. */
+    /* Sudut bawah: panel salin (kanan, top 50px) menempati sudut kanan atas,
+       jadi rel tidak boleh di sana. */
     '.icc-rail {',
     '  position: fixed; bottom: 14px; right: 14px; display: inline-flex; align-items: center; gap: 7px;',
     '  height: 28px; padding: 0 9px; background: #14130f; color: #efeae0; border: 1px solid #14130f;',
