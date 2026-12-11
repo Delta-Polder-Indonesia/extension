@@ -808,6 +808,26 @@ test('nilai sensitif tidak dipakai sebagai kandidat selector', () => {
   assertResolves(document, selector, link);
 });
 
+test('ID dan class berbentuk kredensial tidak bocor melalui selector, XPath, atribut, atau HTML', () => {
+  const { hooks, document } = loadContent();
+  const secretId = 'access-token';
+  const secretClass = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
+  const el = withAttrs(document, 'div', { id: secretId, class: 'kartu ' + secretClass });
+  const selector = hooks.buildSelector(el);
+  const xpath = hooks.shortXPath(el);
+  const attrs = hooks.attributeBlock(el);
+  const html = hooks.outerHtml(el).text;
+
+  assert.ok(!selector.includes(secretId), selector);
+  assert.ok(!xpath.includes(secretId), xpath);
+  assert.ok(!attrs.includes(secretId), attrs);
+  assert.ok(!attrs.includes(secretClass), attrs);
+  assert.ok(attrs.includes('kartu'), attrs);
+  assert.ok(!html.includes(secretId), html);
+  assert.ok(!html.includes(secretClass), html);
+  assertResolves(document, selector, el);
+});
+
 test('hasil akhir clipboard tidak memuat nilai sensitif pada semua mode', () => {
   const copied = [];
   const { document, api } = loadContent({ clipboard: { writeText: (text) => { copied.push(text); return Promise.resolve(); } } });
