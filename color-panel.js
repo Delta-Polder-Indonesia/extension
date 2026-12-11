@@ -975,7 +975,17 @@
   }
 
   function walkCssRules(rules, ctx, depth, conditions) {
-    if (!rules || depth > MAX_RULE_DEPTH || ctx.list.length >= MAX_ROOT_TOKENS) return;
+    if (!rules) return;
+    if (depth > MAX_RULE_DEPTH) {
+      // Batas kedalaman berarti masih mungkin ada deklarasi yang belum dibaca.
+      // Jangan biarkan deklarasi yang terlihat diklaim sebagai pemenang cascade.
+      ctx.incomplete = true;
+      return;
+    }
+    if (ctx.list.length >= MAX_ROOT_TOKENS) {
+      ctx.truncated = true;
+      return;
+    }
     for (var i = 0; i < rules.length && ctx.list.length < MAX_ROOT_TOKENS; i++) {
       var rule = rules[i];
       if (!rule) continue;
@@ -1198,14 +1208,21 @@
 
   function sanitizeSourceUrl(value) {
     return String(value || '')
-      .replace(/([?&#])([^?&#=\s]+)=([^&#\s]*)/g, function (match, sep, name, raw) {
+      .replace(/([?&#])([^?&#=\\s]+)=([^&#\\s]*)/g, function (match, sep, name, raw) {
         var decodedName = name;
         var decodedValue = raw;
-        try { decodedName = decodeURIComponent(name.replace(/\+/g, ' ')); } catch (err) {}
-        try { decodedValue = decodeURIComponent(raw.replace(/\+/g, ' ')); } catch (err) {}
+        try { decodedName = decodeURIComponent(name.replace(/\\+/g, ' ')); } catch (err) {}
+        try { decodedValue = decodeURIComponent(raw.replace(/\\+/g, ' ')); } catch (err) {}
         return sourceNameIsSecret(decodedName) || sourceLooksSecret(decodedValue) ? sep + name + '=' + SOURCE_REDACTED : match;
       })
-      .replace(/(\/\/[^/?#\s]*:)([^@/?#\s]+)(@)/g, '$1' + SOURCE_REDACTED + '$3');
+      // Token kredensial dapat ditempatkan sebagai segmen path CDN/API.
+      // Segmen URL biasa tetap dipertahankan.
+      .replace(/(^|\\/)([^/?#\\s]+)(?=\\/|[?#]|$)/g, function (match, slash, segment) {
+        var decoded = segment;
+        try { decoded = decodeURIComponent(segment); } catch (err) {}
+        return sourceLooksSecret(decoded) ? slash + SOURCE_REDACTED : match;
+      })
+      .replace(/(\\/\\/[^/?#\\s]*:)([^@/?#\\s]+)(@)/g, '$1' + SOURCE_REDACTED + '$3');
   }
 
   function sanitizeSourceText(value) {
@@ -1219,8 +1236,10 @@
 
   function sanitizeCssSelector(selector) {
     return String(selector || '')
-      .replace(/\[\s*([^\s~|^$*!=\]]+)\s*=\s*(["'])(.*?)\2\s*\]/g, function (match, name, quote, value) {
-        return sourceNameIsSecret(name) || sourceLooksSecret(value) ? match.replace(value, SOURCE_REDACTED) : match;
+      .replace(/(\\[\\s*([^\\s~|^$*!=\\]]+)\\s*(?:[~|^$*]?=)\\s*)(?:(['"])(.*?)\\3|([^\\s\\]]+))(\\s*[is]?\\s*\\])/gi, function (match, prefix, name, quote, quotedValue, bareValue, suffix) {
+        var value = quote ? quotedValue : bareValue;
+        if (!sourceNameIsSecret(name) && !sourceLooksSecret(value)) return match;
+        return prefix + (quote ? quote + SOURCE_REDACTED + quote : SOURCE_REDACTED) + suffix;
       })
       .replace(/([#.])([A-Za-z0-9_-]{1,})/g, function (match, prefix, value) {
         return sourceNameIsSecret(value) || sourceLooksSecret(value) ? prefix + SOURCE_REDACTED : match;
