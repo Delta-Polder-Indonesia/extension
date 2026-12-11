@@ -33,6 +33,20 @@ test('setiap berkas ikon ada dan berukuran sesuai', () => {
   }
 });
 
+test('manifest tidak memperluas izin: tanpa host_permissions dan hanya frame utama', () => {
+  assert.equal(manifest.manifest_version, 3);
+  assert.deepEqual([...manifest.permissions].sort(), ['activeTab', 'scripting', 'storage']);
+  assert.equal(manifest.host_permissions, undefined);
+  assert.equal(manifest.optional_host_permissions, undefined);
+  assert.ok(Array.isArray(manifest.content_scripts) && manifest.content_scripts.length > 0);
+  for (const cs of manifest.content_scripts) {
+    // Frame di dalam iframe tidak mendapat content script.
+    assert.ok(cs.all_frames !== true, 'all_frames harus tetap false');
+    assert.ok(cs.match_about_blank !== true, 'match_about_blank harus tetap false');
+    assert.ok(cs.match_origin_as_fallback !== true, 'match_origin_as_fallback harus tetap false');
+  }
+});
+
 test('ikon toolbar memakai berkas yang sama dengan ikon ekstensi', () => {
   const toolbar = manifest.action.default_icon;
   assert.ok(toolbar && typeof toolbar === 'object', 'action.default_icon belum diisi');

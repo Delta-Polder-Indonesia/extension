@@ -726,6 +726,19 @@
   }
 
   // Alasan buildSelector() gagal, untuk ditampilkan di laporan.
+  /*
+   * Batas lintas-dokumen (hasil audit kompatibilitas DOM):
+   * - Shadow DOM terbuka: event dari dalam shadow root di-retarget ke host,
+   *   sehingga mode salin dan Detektor Warna menyasar host, bukan elemen di
+   *   dalamnya. Selector elemen di dalam shadow root juga tidak dapat
+   *   diverifikasi dengan document.querySelectorAll(), jadi buildSelector()
+   *   mengembalikan null dengan alasan eksplisit.
+   * - Shadow DOM tertutup: host.shadowRoot bernilai null; isinya tidak dapat
+   *   diakses dan tidak didukung.
+   * - iframe: content script hanya dipasang di frame utama (all_frames false),
+   *   sehingga elemen di dalam iframe tidak dapat diinspeksi; yang disalin
+   *   adalah elemen <iframe>-nya.
+   */
   function selectorFailure(el) {
     if (!el || el.nodeType !== 1) return 'elemen tidak valid';
     if (el.isConnected === false) return 'elemen tidak terpasang di dokumen';

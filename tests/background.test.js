@@ -215,6 +215,35 @@ test('pesan IC_COLOR_CAPTURE tetap dijawab walau tab sudah tertutup', async () =
   assert.equal(bg.calls.capture.length, 0);
 });
 
+test('pesan dan injeksi hanya menyasar frame utama tab', async () => {
+  const bg = loadBackground({ contentInstalled: false, colorInstalled: false });
+  const tab = { id: 11, url: 'https://example.test/halaman' };
+  const sendExtra = [];
+  const scriptTargets = [];
+  const send = bg.chrome.tabs.sendMessage;
+  bg.chrome.tabs.sendMessage = function (...args) {
+    sendExtra.push(args.slice(2));
+    return send.apply(this, args);
+  };
+  const execute = bg.chrome.scripting.executeScript;
+  bg.chrome.scripting.executeScript = function (options) {
+    scriptTargets.push(plain(options.target));
+    return execute.call(this, options);
+  };
+
+  bg.listeners.action(tab);
+  await flush();
+  bg.clock.advance(301);
+  bg.listeners.command('toggle-color-panel', tab);
+  await flush();
+
+  // Tanpa frameId, pesan hanya diterima content script frame utama.
+  assert.ok(sendExtra.length > 0);
+  assert.ok(sendExtra.every((extra) => extra.length === 0), JSON.stringify(sendExtra));
+  // Injeksi tanpa allFrames hanya memasang skrip di frame utama.
+  assert.deepEqual(scriptTargets, [{ tabId: 11 }, { tabId: 11 }]);
+});
+
 test('pintasan keyboard di-debounce agar tombol yang ditahan tidak memicu berulang', async () => {
   const bg = loadBackground();
   const tab = { id: 3, url: 'https://example.test/halaman' };

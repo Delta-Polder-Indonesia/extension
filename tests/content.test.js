@@ -426,6 +426,102 @@ test('setiap elemen terpasang menghasilkan selector yang menunjuk tepat dirinya'
   assert.ok(checked >= 16, 'halaman uji harus memuat seluruh elemen');
 });
 
+/* --------------------------------------------- Shadow DOM & iframe (batas) */
+
+/** Pasang elemen di dalam shadow root host (open atau closed). */
+function shadowChild(document, host, tag, attrs, root) {
+  const shadow = root || host.shadowRoot || host.attachShadow({ mode: 'open' });
+  const node = document.createElement(tag);
+  for (const name of Object.keys(attrs || {})) node.setAttribute(name, attrs[name]);
+  shadow.appendChild(node);
+  return node;
+}
+
+test('elemen di dalam open shadow root tidak mendapat selector dokumen', () => {
+  const { hooks, document } = loadContent();
+  const host = withAttrs(document, 'div', { id: 'host' });
+  const inner = shadowChild(document, host, 'button', { id: 'didalam', class: 'tombol' });
+
+  assert.equal(inner.isConnected, true);
+  assert.equal(hooks.buildSelector(inner), null);
+  assert.equal(hooks.selectorFailure(inner), 'elemen berada di dalam shadow root');
+  // Selector dokumen tidak pernah menunjuk elemen di dalam shadow root.
+  assert.equal(document.querySelectorAll('#didalam').length, 0);
+  assert.equal(document.querySelectorAll('.tombol').length, 0);
+  // Host tetap mendapat selector dokumen yang terbukti unik.
+  assert.equal(hooks.buildSelector(host), '#host');
+  assertResolves(document, '#host', host);
+});
+
+test('shadow root bersarang: batas tetap berlaku dan alasan gagal eksplisit', () => {
+  const { hooks, api, document } = loadContent();
+  const outerHost = withAttrs(document, 'div', { id: 'luar' });
+  const outer = outerHost.attachShadow({ mode: 'open' });
+  const innerHost = shadowChild(document, outerHost, 'section', { id: 'tengah' }, outer);
+  const inner = innerHost.attachShadow({ mode: 'open' });
+  const deep = shadowChild(document, innerHost, 'span', { id: 'dalam' }, inner);
+
+  assert.equal(hooks.buildSelector(deep), null);
+  assert.equal(hooks.selectorFailure(deep), 'elemen berada di dalam shadow root');
+  // Rantai host: dalam → tengah → luar → dokumen.
+  assert.equal(deep.getRootNode().host, innerHost);
+  assert.equal(innerHost.getRootNode().host, outerHost);
+  assert.equal(outerHost.getRootNode(), document);
+
+  // Laporan menyebut alasan gagalnya, bukan selector tebakan.
+  const payload = api.buildPayload(deep, 'lengkap');
+  assert.ok(payload.includes('(gagal: elemen berada di dalam shadow root)'), payload);
+  assert.ok(!/Selector\s+: #dalam/.test(payload), payload);
+  assert.ok(!/Selector\s+: span/.test(payload), payload);
+});
+
+test('hover dan klik pada elemen di dalam open shadow root menyasar host', () => {
+  const copied = [];
+  const { document, api } = loadContent({ clipboard: { writeText: (text) => { copied.push(text); return Promise.resolve(); } } });
+  const host = withAttrs(document, 'div', { id: 'host', class: 'kartu' });
+  const inner = shadowChild(document, host, 'button', { id: 'didalam' });
+  inner.textContent = 'Beli';
+
+  api.activate();
+  // Event dari dalam shadow root di-retarget ke host; composedPath() memuat
+  // elemen asli. Mode salin memakai e.target, jadi yang disalin adalah host.
+  const path = [inner, host.shadowRoot, host, document.body, document.documentElement];
+  document.dispatch('mousemove', makeEvent('mousemove', { target: host, composedPath: () => path, clientX: 10, clientY: 10 }));
+  document.dispatch('click', makeEvent('click', { target: host, composedPath: () => path, clientX: 10, clientY: 10 }));
+
+  assert.equal(copied.length, 1);
+  assert.ok(copied[0].includes('<div#host.kartu>'), copied[0]);
+  assert.match(copied[0], /Selector\s+: #host/);
+  assert.ok(!copied[0].includes('didalam'), copied[0]);
+  assert.ok(!copied[0].includes('Beli'), copied[0]);
+});
+
+test('closed shadow root tidak dapat diakses dari halaman', () => {
+  const { hooks, document } = loadContent();
+  const host = withAttrs(document, 'div', { id: 'tertutup' });
+  const root = host.attachShadow({ mode: 'closed' });
+  const inner = shadowChild(document, host, 'p', { id: 'rahasia' }, root);
+
+  assert.equal(host.shadowRoot, null);
+  assert.equal(document.querySelector('#rahasia'), null);
+  // Elemen di dalamnya (bila dirujuk lewat API) tetap gagal secara eksplisit.
+  assert.equal(hooks.buildSelector(inner), null);
+  assert.equal(hooks.selectorFailure(inner), 'elemen berada di dalam shadow root');
+  // Host tetap dapat diinspeksi seperti elemen biasa.
+  assert.equal(hooks.buildSelector(host), '#tertutup');
+});
+
+test('elemen iframe diinspeksi sebagai elemen; dokumen di dalamnya tidak dijangkau', () => {
+  const { hooks, document } = loadContent();
+  const frame = withAttrs(document, 'iframe', { id: 'bingkai', src: 'https://situs.test/isi', title: 'Bingkai' });
+
+  const selector = hooks.buildSelector(frame);
+  assertResolves(document, selector, frame);
+  assert.match(hooks.attributeBlock(frame), /src\s+: https:\/\/situs\.test\/isi/);
+  // Tidak ada atribut atau konten dokumen iframe yang ikut terbawa.
+  assert.ok(!hooks.outerHtml(frame).text.includes('contentDocument'));
+});
+
 /* ------------------------------------------------------ atribut sensitif */
 
 /** Buat elemen dengan atribut dan pasang ke dokumen. */

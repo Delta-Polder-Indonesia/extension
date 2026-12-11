@@ -429,9 +429,22 @@ class StubElement {
   }
 
   get isConnected() {
+    // Elemen di dalam shadow root terhubung bila host-nya terhubung.
     let node = this;
-    while (node.parentElement) node = node.parentElement;
-    return node === this.ownerDocument.documentElement;
+    while (node) {
+      if (node === this.ownerDocument.documentElement) return true;
+      if (node.parentElement) {
+        node = node.parentElement;
+      } else {
+        const root = node._root;
+        node = root && root.host ? root.host : null;
+      }
+    }
+    return false;
+  }
+
+  getRootNode() {
+    return this._root || this.ownerDocument;
   }
 
   _setAttrRaw(name, value) {
@@ -610,12 +623,17 @@ class StubElement {
 
   attachShadow(init) {
     const mode = (init && init.mode) || 'open';
+    const host = this;
     this._shadow = {
       mode,
+      // ShadowRoot: nodeType 11 dan host pemiliknya.
+      nodeType: 11,
+      host,
       children: [],
       appendChild(child) {
         this.children.push(child);
         child.parentElement = null;
+        child._root = this;
         return child;
       },
       querySelector() {

@@ -1159,6 +1159,9 @@
     if (doc.body && doc.body !== doc.documentElement) nodes.push(doc.body);
     var scope = doc.body || doc.documentElement;
     if (scope && scope.querySelectorAll) {
+      // querySelectorAll('*') tidak menembus shadow root (terbuka maupun
+      // tertutup) dan tidak menjangkau dokumen iframe, jadi warna yang hanya
+      // dipakai di dalamnya tidak masuk palet.
       var descendants = scope.querySelectorAll('*');
       for (var n = 0; n < descendants.length; n++) nodes.push(descendants[n]);
     }
