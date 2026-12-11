@@ -1066,12 +1066,31 @@
       selectorMatches[i] = selectorMatchesRoot(ctx, list[i]);
     }
 
+    // getComputedStyle() dapat mengembalikan nilai hasil substitusi var().
+    // Jika tidak ada deklarasi yang nilainya sama dengan hasil komputasi,
+    // jangan menyimpulkan semua deklarasi sebagai tertimpa: sumber pemenang
+    // mungkin berada pada stylesheet/rule yang tidak terbaca atau nilai
+    // deklarasinya telah diselesaikan browser. Dalam keadaan ini semuanya
+    // tetap kandidat.
+    var hasKnownEffectiveDeclaration = Object.create(null);
+    for (i = 0; i < list.length; i++) {
+      var candidate = list[i];
+      if (selectorMatches[i] === true &&
+          !conditionsUnevaluated(candidate.conditions) &&
+          candidate.effectiveValue !== null &&
+          candidate.effectiveValue !== '' &&
+          candidate.value === candidate.effectiveValue) {
+        hasKnownEffectiveDeclaration[candidate.name] = true;
+      }
+    }
+
     for (i = 0; i < list.length; i++) {
       var tok = list[i];
       var selectorMatch = selectorMatches[i];
       if (selectorMatch === false) tok.effective = false;
       else if (ctx.incomplete || ctx.truncated || selectorMatch === null || tok.effectiveValue === null || conditionsUnevaluated(tok.conditions)) tok.effective = null;
       else if (tok.effectiveValue === '') tok.effective = false;
+      else if (!hasKnownEffectiveDeclaration[tok.name]) tok.effective = null;
       else if (tok.value !== tok.effectiveValue) tok.effective = false;
       else {
         // getComputedStyle() tidak mengungkap deklarasi pemenang. Bila ada
