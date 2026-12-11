@@ -1208,21 +1208,21 @@
 
   function sanitizeSourceUrl(value) {
     return String(value || '')
-      .replace(/([?&#])([^?&#=\\s]+)=([^&#\\s]*)/g, function (match, sep, name, raw) {
+      .replace(/([?&#])([^?&#=\s]+)=([^&#\s]*)/g, function (match, sep, name, raw) {
         var decodedName = name;
         var decodedValue = raw;
-        try { decodedName = decodeURIComponent(name.replace(/\\+/g, ' ')); } catch (err) {}
-        try { decodedValue = decodeURIComponent(raw.replace(/\\+/g, ' ')); } catch (err) {}
+        try { decodedName = decodeURIComponent(name.replace(/\+/g, ' ')); } catch (err) {}
+        try { decodedValue = decodeURIComponent(raw.replace(/\+/g, ' ')); } catch (err) {}
         return sourceNameIsSecret(decodedName) || sourceLooksSecret(decodedValue) ? sep + name + '=' + SOURCE_REDACTED : match;
       })
       // Token kredensial dapat ditempatkan sebagai segmen path CDN/API.
       // Segmen URL biasa tetap dipertahankan.
-      .replace(/(^|\\/)([^/?#\\s]+)(?=\\/|[?#]|$)/g, function (match, slash, segment) {
+      .replace(/(^|\/)([^/?#\s]+)(?=\/|[?#]|$)/g, function (match, slash, segment) {
         var decoded = segment;
         try { decoded = decodeURIComponent(segment); } catch (err) {}
         return sourceLooksSecret(decoded) ? slash + SOURCE_REDACTED : match;
       })
-      .replace(/(\\/\\/[^/?#\\s]*:)([^@/?#\\s]+)(@)/g, '$1' + SOURCE_REDACTED + '$3');
+      .replace(/(\/\/[^/?#\s]*:)([^@/?#\s]+)(@)/g, '$1' + SOURCE_REDACTED + '$3');
   }
 
   function sanitizeSourceText(value) {
@@ -1236,7 +1236,7 @@
 
   function sanitizeCssSelector(selector) {
     return String(selector || '')
-      .replace(/(\\[\\s*([^\\s~|^$*!=\\]]+)\\s*(?:[~|^$*]?=)\\s*)(?:(['"])(.*?)\\3|([^\\s\\]]+))(\\s*[is]?\\s*\\])/gi, function (match, prefix, name, quote, quotedValue, bareValue, suffix) {
+      .replace(/(\[\s*([^\s~|^$*!=\]]+)\s*(?:[~|^$*]?=)\s*)(?:(["'])(.*?)\3|([^\s\]]+))(\s*[is]?\s*\])/gi, function (match, prefix, name, quote, quotedValue, bareValue, suffix) {
         var value = quote ? quotedValue : bareValue;
         if (!sourceNameIsSecret(name) && !sourceLooksSecret(value)) return match;
         return prefix + (quote ? quote + SOURCE_REDACTED + quote : SOURCE_REDACTED) + suffix;
