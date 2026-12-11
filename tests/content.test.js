@@ -808,6 +808,48 @@ test('nilai sensitif tidak dipakai sebagai kandidat selector', () => {
   assertResolves(document, selector, link);
 });
 
+test('ID dan class berbentuk kredensial tidak bocor melalui selector, XPath, atribut, HTML, atau mode Tailwind', () => {
+  const { hooks, document, api } = loadContent();
+  const secretId = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
+  const secretClass = 'ghp_ijklmnopqrstuvwxyz0123456789abcdef';
+  const el = withAttrs(document, 'div', { id: secretId, class: 'kartu ' + secretClass });
+  const selector = hooks.buildSelector(el);
+  const xpath = hooks.shortXPath(el);
+  const attrs = hooks.attributeBlock(el);
+  const html = hooks.outerHtml(el).text;
+
+  assert.ok(!selector.includes(secretId), selector);
+  assert.ok(!xpath.includes(secretId), xpath);
+  assert.ok(!attrs.includes(secretId), attrs);
+  assert.ok(!attrs.includes(secretClass), attrs);
+  assert.ok(attrs.includes('kartu'), attrs);
+  assert.ok(!html.includes(secretId), html);
+  assert.ok(!html.includes(secretClass), html);
+  assertResolves(document, selector, el);
+
+  for (const mode of ['lengkap', 'tailwind', 'css', 'html', 'aset']) {
+    const text = api.buildPayload(el, mode);
+    assert.ok(!text.includes(secretId), mode + ': ' + text);
+    assert.ok(!text.includes(secretClass), mode + ': ' + text);
+  }
+});
+
+test('nama id dan class yang hanya berbunyi seperti kredensial tetap utuh', () => {
+  const { hooks, document, api } = loadContent();
+  const el = withAttrs(document, 'div', { id: 'session', class: 'token keyword' });
+  const attrs = hooks.attributeBlock(el);
+  const html = hooks.outerHtml(el).text;
+  const tailwind = api.buildPayload(el, 'tailwind');
+
+  assert.ok(attrs.includes('session'), attrs);
+  assert.ok(attrs.includes('token keyword'), attrs);
+  assert.ok(html.includes('id="session"'), html);
+  assert.ok(html.includes('class="token keyword"'), html);
+  assert.equal(hooks.buildSelector(el), '#session');
+  assert.ok(tailwind.includes('class bawaan'), tailwind);
+  assert.ok(tailwind.includes('token keyword'), tailwind);
+});
+
 test('hasil akhir clipboard tidak memuat nilai sensitif pada semua mode', () => {
   const copied = [];
   const { document, api } = loadContent({ clipboard: { writeText: (text) => { copied.push(text); return Promise.resolve(); } } });

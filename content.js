@@ -88,8 +88,6 @@
     /^AIza[\w-]{35}$/,                                        // Google API key
     /^[A-Fa-f0-9]{32,}$/                                      // hex panjang (hash/kunci)
   ];
-  // Atribut yang nilainya diperiksa bentuknya (selain data-*).
-  var SECRET_VALUE_ATTRS = { value: 1, 'aria-label': 1, placeholder: 1, content: 1 };
   // Atribut yang menjadi petunjuk konteks sebuah kolom.
   var FIELD_HINT_ATTRS = ['name', 'id', 'autocomplete', 'aria-label', 'placeholder', 'data-testid'];
   var FIELD_SECRET_RE = /(?:password|passwd|\bpwd\b|kata sandi|\bsandi\b|\btoken\b|\bsecret\b|\bapi key\b|\bprivate key\b|\bcredential|\bkredensial\b|\botp\b|\bone time\b|\bcvv\b|\bcvc\b|\bcsc\b|\bpin\b|\bcsrf\b|\bxsrf\b|\bnonce\b|\bcard number\b|\bnomor kartu\b|\bkartu kredit\b|\bcredit card\b|\bssn\b|\bsession id\b)/;
@@ -407,19 +405,20 @@
     var out = [];
     for (var i = 0; i < el.classList.length && out.length < (max || 3); i++) {
       var c = el.classList[i];
-      if (c && /^[A-Za-z0-9_-]+$/.test(c)) out.push(c);
+      if (c && /^[A-Za-z0-9_-]+$/.test(c) && !isSensitiveIdentifier(c)) out.push(c);
     }
     return out;
   }
 
   function tagLabel(el) {
     var tag = localTag(el);
+    var id = el.id && !isSensitiveIdentifier(el.id) ? el.id : '';
     var label = tag;
-    if (el.id) label += '#' + el.id;
+    if (id) label += '#' + id;
     var classes = cssClassList(el, 3);
     if (classes.length) label += '.' + classes.join('.');
     if (label.length > 64) {
-      label = tag + (el.id ? '#' + el.id : '');
+      label = tag + (id ? '#' + id : '');
       if (classes.length) label += '.' + classes[0] + '...';
     }
     return label;
@@ -535,6 +534,23 @@
   }
 
   /**
+   * Identitas (id atau class) yang bentuknya menyerupai kredensial, mis.
+   * token GitHub atau JWT yang tertanam di nama class. Nama yang hanya
+   * berbunyi seperti kredensial ("token", "session") adalah label biasa dan
+   * tetap utuh agar selector dan HTML yang disalin tidak kehilangan konteks.
+   */
+  function isSensitiveIdentifier(value) {
+    return looksSecret(value);
+  }
+
+  // Class disensor satu per satu; spasi berlebih dinormalkan.
+  function redactClassValue(value) {
+    return String(value === null || value === undefined ? '' : value).split(/\s+/).map(function (part) {
+      return isSensitiveIdentifier(part) ? REDACTED : part;
+    }).join(' ');
+  }
+
+  /**
    * Nilai atribut yang aman untuk disalin. Atribut bernama rahasia, nilai
    * kolom kredensial, dan nilai berbentuk token disensor; parameter URL
    * bernama rahasia disensor di dalam URL. Atribut lain tidak berubah.
@@ -543,8 +559,12 @@
     var value = raw === null || raw === undefined ? '' : String(raw);
     var lower = String(name).toLowerCase();
     if (isSecretName(lower)) return REDACTED;
+    if (lower === 'id' && isSensitiveIdentifier(value)) return REDACTED;
+    if (lower === 'class') value = redactClassValue(value);
     if (isValueAttr(el, lower) && isSecretField(el)) return REDACTED;
-    if ((lower.indexOf('data-') === 0 || hasOwn(SECRET_VALUE_ATTRS, lower)) && looksSecret(value)) return REDACTED;
+    // Nilai berbentuk kredensial disensor di atribut mana pun, termasuk
+    // token yang tertanam pada path href atau src.
+    if (looksSecret(value)) return REDACTED;
     return scrubUrl(value);
   }
 
@@ -605,7 +625,7 @@
     var special = [];
     for (var i = 0; i < el.classList.length; i++) {
       var c = el.classList[i];
-      if (!c) continue;
+      if (!c || isSensitiveIdentifier(c)) continue;
       if (/^[A-Za-z0-9_-]+$/.test(c)) safe.push(c);
       else special.push(c);
     }
@@ -616,7 +636,7 @@
   // bila ada saudara dengan tag yang sama.
   function segmentFor(el) {
     var seg = localTag(el);
-    if (el.id) return '#' + escId(el.id);
+    if (el.id && !isSensitiveIdentifier(el.id)) return '#' + escId(el.id);
     var classes = selectorClasses(el, 3);
     if (classes.length) seg += '.' + classes.map(escId).join('.');
     var sibs = sameTagSiblings(el);
@@ -682,7 +702,7 @@
     var direct = [];
     var i;
 
-    if (el.id) {
+    if (el.id && !isSensitiveIdentifier(el.id)) {
       direct.push('#' + escId(el.id));
       if (tag) direct.push(tag + '#' + escId(el.id));
     }
@@ -701,7 +721,7 @@
 
     var classes = el.classList;
     for (i = 0; classes && i < classes.length; i++) {
-      if (classes[i] && classIsUnique(classes[i], el)) {
+      if (classes[i] && !isSensitiveIdentifier(classes[i]) && classIsUnique(classes[i], el)) {
         var cls = '.' + escId(classes[i]);
         return isUnique(cls, el) ? cls : null;
       }
@@ -755,7 +775,7 @@
   }
 
   function hasSimpleId(el) {
-    return !!(el.id && /^[A-Za-z_][\w.-]*$/.test(el.id));
+    return !!(el.id && !isSensitiveIdentifier(el.id) && /^[A-Za-z_][\w.-]*$/.test(el.id));
   }
 
   /**
@@ -1603,7 +1623,7 @@
     // tailwindClasses() sudah memanggil getComputedStyle sendiri; panggilan
     // ganda di sini hanya memicu style recalculation tanpa dipakai.
     var utilities = tailwindClasses(el);
-    var own = (el.getAttribute('class') || '').replace(/\s+/g, ' ').trim();
+    var own = redactClassValue(el.getAttribute('class')).trim();
     var lines = [];
     lines.push('  ' + pad('class bawaan', 14) + ' : ' + (own || '(tanpa class)'));
     lines.push('  ' + pad('utility', 14) + ' : ' + utilities.join(' '));

@@ -975,7 +975,17 @@
   }
 
   function walkCssRules(rules, ctx, depth, conditions) {
-    if (!rules || depth > MAX_RULE_DEPTH || ctx.list.length >= MAX_ROOT_TOKENS) return;
+    if (!rules) return;
+    if (depth > MAX_RULE_DEPTH) {
+      // Batas kedalaman berarti masih mungkin ada deklarasi yang belum dibaca.
+      // Jangan biarkan deklarasi yang terlihat diklaim sebagai pemenang cascade.
+      ctx.incomplete = true;
+      return;
+    }
+    if (ctx.list.length >= MAX_ROOT_TOKENS) {
+      ctx.truncated = true;
+      return;
+    }
     for (var i = 0; i < rules.length && ctx.list.length < MAX_ROOT_TOKENS; i++) {
       var rule = rules[i];
       if (!rule) continue;
@@ -1013,7 +1023,9 @@
           walkCssRules(rule.cssRules, ctx, depth + 1, next);
         }
       } catch (err) {
-        // Aturan yang tidak dapat dibaca: lewati.
+        // Aturan yang tidak dapat dibaca: lewati, tetapi jangan mengklaim
+        // sumber yang terlihat sebagai pemenang cascade secara pasti.
+        ctx.incomplete = true;
       }
     }
   }
@@ -1029,6 +1041,16 @@
     }
   }
 
+  // Apakah selector sebuah deklarasi cocok dengan <html> saat ini: true,
+  // false, atau null bila tidak dapat dievaluasi (selector tidak valid atau
+  // matches() tidak tersedia).
+  function selectorMatchesRoot(ctx, token) {
+    if (token.sheet === -1 || token.selector === ':root (inline)') return true;
+    var root = ctx.doc && ctx.doc.documentElement;
+    if (!root || typeof root.matches !== 'function') return token.selector === ':root' || token.selector === 'html' ? true : null;
+    try { return !!root.matches(token.selector); } catch (err) { return null; }
+  }
+
   /**
    * Tandai setiap deklarasi terhadap nilai efektif :root. Kaskade (urutan,
    * spesifisitas, !important, lapisan, kueri media) dievaluasi oleh browser
@@ -1039,6 +1061,7 @@
     var cs = rootComputedStyle(ctx);
     var cache = Object.create(null);
     var list = ctx.list;
+    var selectorMatches = [];
     var i;
     for (i = 0; i < list.length; i++) {
       var name = list[i].name;
@@ -1048,36 +1071,58 @@
           try {
             var raw = cs.getPropertyValue(name);
             value = raw === null || raw === undefined ? '' : String(raw).trim();
-          } catch (err) {
-            value = null;
-          }
+          } catch (err) { value = null; }
         }
         cache[name] = value;
       }
       list[i].effectiveValue = cache[name];
+      selectorMatches[i] = selectorMatchesRoot(ctx, list[i]);
     }
+
+    // getComputedStyle() dapat mengembalikan nilai hasil substitusi var().
+    // Jika tidak ada deklarasi yang nilainya sama dengan hasil komputasi,
+    // jangan menyimpulkan semua deklarasi sebagai tertimpa: sumber pemenang
+    // mungkin berada pada stylesheet/rule yang tidak terbaca atau nilai
+    // deklarasinya telah diselesaikan browser. Dalam keadaan ini semuanya
+    // tetap kandidat.
+    var hasKnownEffectiveDeclaration = Object.create(null);
+    for (i = 0; i < list.length; i++) {
+      var candidate = list[i];
+      if (selectorMatches[i] === true &&
+          !conditionsUnevaluated(candidate.conditions) &&
+          candidate.effectiveValue !== null &&
+          candidate.effectiveValue !== '' &&
+          candidate.value === candidate.effectiveValue) {
+        hasKnownEffectiveDeclaration[candidate.name] = true;
+      }
+    }
+
     for (i = 0; i < list.length; i++) {
       var tok = list[i];
-      if (tok.effectiveValue === null || conditionsUnevaluated(tok.conditions)) {
-        tok.effective = null;
-      } else if (tok.effectiveValue === '') {
-        // Tidak ada deklarasi aktif yang menghasilkan nilai pada :root
-        // (selector tidak cocok dengan <html> saat ini).
-        tok.effective = false;
-      } else {
-        tok.effective = tok.value === tok.effectiveValue;
+      var selectorMatch = selectorMatches[i];
+      if (selectorMatch === false) tok.effective = false;
+      else if (selectorMatch === null || tok.effectiveValue === null || conditionsUnevaluated(tok.conditions)) tok.effective = null;
+      else if (tok.effectiveValue === '') tok.effective = false;
+      else if (!hasKnownEffectiveDeclaration[tok.name]) tok.effective = null;
+      else if (tok.value !== tok.effectiveValue) tok.effective = false;
+      // Pemindaian yang tidak lengkap tidak dapat membuktikan deklarasi mana
+      // yang menang, tetapi deklarasi yang nilainya berbeda dari nilai efektif
+      // pasti bukan pemenang dan tetap tertimpa.
+      else if (ctx.incomplete || ctx.truncated) tok.effective = null;
+      else {
+        // getComputedStyle() tidak mengungkap deklarasi pemenang. Bila ada
+        // deklarasi lain dengan nilai identik atau sumber yang belum dapat
+        // dievaluasi, jangan mengklaim salah satunya sebagai pemenang.
+        var ambiguous = false;
+        for (var j = 0; j < list.length; j++) {
+          if (j === i || list[j].name !== tok.name || selectorMatches[j] === false) continue;
+          if (selectorMatches[j] === null || conditionsUnevaluated(list[j].conditions) || list[j].value === tok.effectiveValue) {
+            ambiguous = true;
+            break;
+          }
+        }
+        tok.effective = ambiguous ? null : true;
       }
-    }
-    // Nilai efektif ada tetapi tidak sama dengan deklarasi mana pun (mis.
-    // var() sudah disubstitusi): semua deklarasi aktif tetap kandidat.
-    for (i = 0; i < list.length; i++) {
-      var t = list[i];
-      if (t.effective !== false || !t.effectiveValue) continue;
-      var matched = false;
-      for (var j = 0; j < list.length; j++) {
-        if (list[j].name === t.name && list[j].effective === true) { matched = true; break; }
-      }
-      if (!matched) t.effective = null;
     }
     return list;
   }
@@ -1088,7 +1133,9 @@
       view: (doc && doc.defaultView) || window,
       list: [],
       sheet: -1,
-      href: ''
+      href: '',
+      incomplete: false,
+      truncated: false
     };
     if (doc && doc.documentElement && doc.documentElement.style) {
       collectCustomPropsFromStyle(doc.documentElement.style, ':root (inline)', ctx, []);
@@ -1104,9 +1151,12 @@
       try {
         walkCssRules(sheets[i].cssRules, ctx, 0, []);
       } catch (err) {
-        // Stylesheet lintas asal tanpa CORS tidak dapat dibaca cssRules-nya.
+        // Sumber CSS yang tidak terbaca membuat pembuktian pemenang cascade
+        // tidak lengkap; deklarasi yang terlihat tetap menjadi kandidat.
+        ctx.incomplete = true;
       }
     }
+    if (ctx.list.length >= MAX_ROOT_TOKENS) ctx.truncated = true;
     return resolveRootTokens(ctx);
   }
 
@@ -1124,21 +1174,151 @@
     for (var i = 0; i < list.length; i++) {
       var c = list[i];
       if (!c) continue;
-      parts.push(c.text ? '@' + c.kind + ' ' + c.text : '@' + c.kind);
+      parts.push(c.text ? '@' + c.kind + ' ' + sanitizeSourceText(c.text) : '@' + c.kind);
     }
     return parts.join(' · ');
+  }
+
+  // Penyaringan sumber ekspor terpisah dari inspeksi DOM. URL halaman dan
+  // stylesheet dapat membawa kredensial meskipun tidak berasal dari atribut.
+  var SOURCE_REDACTED = '(disensor)';
+
+  function sourceNameTokens(name) {
+    return String(name || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  }
+
+  function sourceNameIsSecret(name) {
+    var tokens = sourceNameTokens(name);
+    var words = { token: 1, secret: 1, password: 1, passwd: 1, auth: 1, authorization: 1, session: 1, csrf: 1, xsrf: 1, credential: 1, credentials: 1, apikey: 1, bearer: 1, signature: 1, sig: 1, privatekey: 1, accesskey: 1, otp: 1, nonce: 1 };
+    for (var i = 0; i < tokens.length; i++) {
+      if (words[tokens[i]]) return true;
+      if (i > 0 && words[tokens[i - 1] + tokens[i]]) return true;
+    }
+    return /(?:accesstoken|refreshtoken|clientsecret|privatekey|apikey|csrftoken|xsrftoken)s?$/.test(String(name || '').replace(/[^a-z0-9]/gi, '').toLowerCase());
+  }
+
+  function sourceLooksSecret(value) {
+    var v = String(value || '').trim();
+    if (v.length < 16) return false;
+    return /eyJ[\w-]{4,}\.eyJ[\w-]{4,}\.[\w-]*/.test(v) ||
+      /(?:Bearer|Basic)\s+[\w-.~+/]{16,}=*/i.test(v) ||
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(v) ||
+      /^(?:sk|pk|rk)_(?:live|test)_[\w]{10,}$/.test(v) ||
+      /^gh[pousr]_[\w]{20,}$/.test(v) ||
+      /^github_pat_[\w]{20,}$/.test(v) ||
+      /^xox[baprs]-[\w-]{10,}$/.test(v) ||
+      /^AKIA[0-9A-Z]{16}$/.test(v) ||
+      /^AIza[\w-]{35}$/.test(v) ||
+      /^[A-Fa-f0-9]{32,}$/.test(v) ||
+      (v.length >= 40 && /^[\w\-+/=]+$/.test(v) && /\d/.test(v) && /[a-z]/.test(v) && /[A-Z]/.test(v));
+  }
+
+  function sanitizeSourceUrl(value) {
+    var redactNextPathSegment = false;
+    return String(value || '')
+      .replace(/([?&#])([^?&#=\s]+)=([^&#\s]*)/g, function (match, sep, name, raw) {
+        var decodedName = name;
+        var decodedValue = raw;
+        try {
+          decodedName = decodeURIComponent(name.replace(/\+/g, ' '));
+        } catch (err) {
+          // Nama tidak valid sebagai URI: periksa apa adanya.
+        }
+        try {
+          decodedValue = decodeURIComponent(raw.replace(/\+/g, ' '));
+        } catch (err) {
+          // Nilai tidak valid sebagai URI: periksa apa adanya.
+        }
+        return sourceNameIsSecret(decodedName) || sourceLooksSecret(decodedValue) ? sep + name + '=' + SOURCE_REDACTED : match;
+      })
+      // Token dapat muncul langsung sebagai segmen path, atau sebagai nilai
+      // setelah segmen bernama token/access_token/session dan sejenisnya.
+      .replace(/(^|\/)([^/?#\s]+)/g, function (match, slash, segment) {
+        var decoded = segment;
+        try {
+          decoded = decodeURIComponent(segment);
+        } catch (err) {
+          // Segmen tidak valid sebagai URI: periksa apa adanya.
+        }
+        var redact = sourceLooksSecret(decoded) || redactNextPathSegment;
+        redactNextPathSegment = !redact && sourceNameIsSecret(decoded);
+        return redact ? slash + SOURCE_REDACTED : match;
+      })
+      .replace(/(\/\/[^/?#\s]*:)([^@/?#\s]+)(@)/g, '$1' + SOURCE_REDACTED + '$3');
+  }
+
+  function sanitizeSourceText(value) {
+    var text = sanitizeSourceUrl(value);
+    if (sourceLooksSecret(text)) return SOURCE_REDACTED;
+    return text
+      .replace(/((?:Bearer|Basic)\s+)[\w-.~+/]{16,}=*/gi, '$1' + SOURCE_REDACTED)
+      .replace(/(eyJ[\w-]{4,}\.eyJ[\w-]{4,}\.)[\w-]*/g, '$1' + SOURCE_REDACTED)
+      .replace(/\b(?:gh[pousr]_[\w]{20,}|github_pat_[\w]{20,}|AKIA[0-9A-Z]{16}|AIza[\w-]{35})\b/g, SOURCE_REDACTED);
+  }
+
+  function sanitizeCssSelector(selector) {
+    return String(selector || '')
+      .replace(/(\[\s*([^\s~|^$*!=\]]+)\s*(?:[~|^$*]?=)\s*)(?:(["'])(.*?)\3|([^\s\]]+))(\s*[is]?\s*\])/gi, function (match, prefix, name, quote, quotedValue, bareValue, suffix) {
+        var value = quote ? quotedValue : bareValue;
+        if (!sourceNameIsSecret(name) && !sourceLooksSecret(value)) return match;
+        return prefix + (quote ? quote + SOURCE_REDACTED + quote : SOURCE_REDACTED) + suffix;
+      })
+      // Id dan class dalam selector adalah nama, bukan nilai: hanya yang
+      // berbentuk kredensial yang disensor (mis. class berawalan ghp_).
+      .replace(/([#.])([A-Za-z0-9_-]{1,})/g, function (match, prefix, value) {
+        return sourceLooksSecret(value) ? prefix + SOURCE_REDACTED : match;
+      });
+  }
+
+  // Nilai warna polos tidak mungkin menjadi kredensial.
+  function isPlainColorValue(value) {
+    var rgba = parseColor(String(value === null || value === undefined ? '' : value));
+    return !!(rgba && rgba.a > 0);
+  }
+
+  /**
+   * Nilai token untuk ditampilkan dan diekspor. Token yang menghasilkan warna
+   * (nilai atau nilai efektifnya berupa warna polos) tidak dapat memuat
+   * kredensial, sehingga nama seperti --auth-color atau --token-color tidak
+   * membuat warnanya ikut disensor. Untuk nilai lain, nama token dipakai
+   * sebagai petunjuk karena kredensial pendek tidak terlihat dari bentuknya.
+   */
+  function safeTokenValue(token, value) {
+    if (!token) return '';
+    var raw = value === undefined ? token.value : value;
+    if (isPlainColorValue(token.value) || isPlainColorValue(token.effectiveValue)) return raw;
+    if (sourceNameIsSecret(token.name) || sourceLooksSecret(raw)) return SOURCE_REDACTED;
+    return sanitizeSourceText(raw);
+  }
+
+  function safeRootTokenForExport(token) {
+    var copy = {};
+    Object.keys(token || {}).forEach(function (key) { copy[key] = token[key]; });
+    copy.value = safeTokenValue(token);
+    if (copy.effectiveValue !== null && copy.effectiveValue !== undefined) {
+      copy.effectiveValue = safeTokenValue(token, copy.effectiveValue);
+    }
+    copy.selector = sanitizeCssSelector(copy.selector);
+    copy.href = sanitizeSourceUrl(copy.href);
+    copy.conditions = (copy.conditions || []).map(function (condition) {
+      var next = {};
+      Object.keys(condition || {}).forEach(function (key) { next[key] = condition[key]; });
+      if (next.text) next.text = sanitizeSourceText(next.text);
+      return next;
+    });
+    return copy;
   }
 
   // Keterangan sumber lengkap: selector, !important, kondisi, stylesheet, status.
   function tokenSourceText(tok) {
     var parts = [];
     if (!tok) return '';
-    if (tok.selector) parts.push(tok.selector);
+    if (tok.selector) parts.push(sanitizeCssSelector(tok.selector));
     if (tok.important) parts.push('!important');
     var conds = tokenConditionsText(tok);
     if (conds) parts.push(conds);
     if (tok.sheet === -1) parts.push('gaya inline <html>');
-    else if (tok.href) parts.push(tok.href);
+    else if (tok.href) parts.push(sanitizeSourceUrl(tok.href));
     else if (typeof tok.sheet === 'number') parts.push('stylesheet #' + (tok.sheet + 1));
     var label = tokenStatusLabel(tok);
     if (label) parts.push(label);
@@ -1285,7 +1465,7 @@
     var list = Array.isArray(colors) ? colors : [];
     var lines = [];
     lines.push('/* Inspect Copy — Detektor Warna');
-    if (meta && meta.url) lines.push('   Sumber: ' + safeComment(meta.url));
+    if (meta && meta.url) lines.push('   Sumber: ' + safeComment(sanitizeSourceUrl(meta.url)));
     lines.push('   Diekspor: ' + new Date().toISOString() + ' */');
     lines.push(':root {');
     if (list.length) {
@@ -1310,7 +1490,8 @@
         // menjadi '* /' sehingga merusak nilai yang sah (mis. url("a*/b.png")).
         // Nilai dari stylesheet sudah valid sebagai nilai deklarasi; hanya
         // teks komentar yang perlu dinetralkan.
-        lines.push('  ' + entry.name + ': ' + entry.value + ';' +
+        var entryValue = safeTokenValue(entry);
+        lines.push('  ' + entry.name + ': ' + entryValue + ';' +
           (entry.note ? ' /* ' + safeComment(entry.note) + ' */' : ''));
       }
     }
@@ -1322,7 +1503,8 @@
       lines.push('/* Deklarasi lain untuk token yang sama (kandidat / tidak efektif saat ini), sumber dicatat:');
       for (var o = 0; o < picked.others.length; o++) {
         var other = picked.others[o];
-        lines.push('   ' + safeComment(other.name + ': ' + other.value + ';' +
+        var otherValue = safeTokenValue(other);
+        lines.push('   ' + safeComment(other.name + ': ' + otherValue + ';' +
           (other.important ? ' !important' : '') + '  <- ' + (tokenSourceText(other) || '(tanpa sumber)')));
       }
       lines.push('*/');
@@ -1402,8 +1584,8 @@
       {
         tool: 'Inspect Copy — Detektor Warna',
         exportedAt: new Date().toISOString(),
-        url: scan.url,
-        title: scan.title,
+        url: sanitizeSourceUrl(scan.url),
+        title: sanitizeSourceText(scan.title),
         elementsScanned: scan.elementsScanned,
         truncated: !!scan.truncated,
         colors: scan.colors.map(function (c) {
@@ -1415,7 +1597,7 @@
             roles: { teks: c.teks || 0, latar: c.latar || 0, batas: c.batas || 0, svg: c.svg || 0 }
           };
         }),
-        rootTokens: scan.rootTokens || []
+        rootTokens: (scan.rootTokens || []).map(safeRootTokenForExport)
       },
       null,
       2
@@ -3413,14 +3595,16 @@
       html += '<div class="icc-empty">Tidak ada custom property <code>--*</code> pada <code>:root</code> / <code>html</code> yang dapat dibaca (stylesheet lintas asal tanpa CORS dilewati).</div>';
     } else {
       html += '<div class="icc-list">' + scan.rootTokens.map(function (tok) {
-        var decl = tok.name + ': ' + tok.value + ';';
+        var displayValue = safeTokenValue(tok);
+        var displaySelector = sanitizeCssSelector(tok.selector);
+        var decl = tok.name + ': ' + displayValue + ';';
         return '<div class="icc-item">' +
           (tok.hex
             ? '<button type="button" class="icc-sw-btn" data-act="inspect-hex" data-hex="' + tok.hex + '" data-role="token" title="Periksa ' + tok.hex + '" aria-label="Periksa warna ' + esc(tok.name) + '"><span class="icc-sw" style="background:' + tok.hex + '"></span></button>'
             : '<span class="icc-sw icc-sw-empty" title="Token non-warna">—</span>') +
           '<span class="icc-item-main"><span class="icc-item-title icc-token-name">' + esc(tok.name) +
             (tokenStatusLabel(tok) ? ' <span class="icc-muted">' + esc(tokenStatusLabel(tok)) + '</span>' : '') + '</span>' +
-          '<span class="icc-item-sub icc-token-val" title="' + esc(tokenSourceText(tok)) + '">' + esc(tok.value) + ' · ' + esc(tok.selector) +
+          '<span class="icc-item-sub icc-token-val" title="' + esc(tokenSourceText(tok)) + '">' + esc(displayValue) + ' · ' + esc(displaySelector) +
             (tokenConditionsText(tok) ? ' · ' + esc(tokenConditionsText(tok)) : '') + '</span></span>' +
           (tok.hex ? '<span class="icc-item-hex">' + tok.hex + '</span>' : '') +
           '<button type="button" class="icc-mini-copy" data-act="copy-text" data-copy="' + esc(decl) + '" data-label="Token ' + esc(tok.name) + '" title="Salin deklarasi" aria-label="Salin deklarasi ' + esc(tok.name) + '">' + ICONS.copy + '</button>' +
@@ -4021,6 +4205,9 @@
       tokenStatusLabel: tokenStatusLabel,
       tokenConditionsText: tokenConditionsText,
       tokenSourceText: tokenSourceText,
+      sanitizeSourceUrl: sanitizeSourceUrl,
+      sanitizeCssSelector: sanitizeCssSelector,
+      resolveRootTokens: resolveRootTokens,
       renderPalette: renderPalette,
       scanPagePalette: scanPagePalette,
       buildCssVariables: buildCssVariables,
