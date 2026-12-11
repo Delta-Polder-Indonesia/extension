@@ -538,6 +538,67 @@ test('ekspor palet menyensor URL halaman, URL stylesheet, selector, dan nilai to
   assert.ok(json.includes('"value": "(disensor)"'), json);
 });
 
+test('sanitasi selector CSS menyensor nilai atribut berkutip dan tanpa kutip', () => {
+  const selector = ':root[data-token=privatevalue][data-session="private-session"][data-theme=dark]';
+  assert.equal(
+    hooks.sanitizeCssSelector(selector),
+    ':root[data-token=(disensor)][data-session="(disensor)"][data-theme=dark]'
+  );
+
+  const pathToken = 'ghp_abcdefghijklmnopqrstuvwxyz1234567890';
+  const withToken = ':root[data-build=' + pathToken + ']';
+  assert.equal(hooks.sanitizeCssSelector(withToken), ':root[data-build=(disensor)]');
+});
+
+test('sanitasi URL menyensor token kredensial pada segmen path dan seluruh jalur ekspor', () => {
+  const pathToken = 'ghp_abcdefghijklmnopqrstuvwxyz1234567890';
+  const url = 'https://cdn.test/assets/' + pathToken + '/theme.css?version=2';
+  const safeUrl = 'https://cdn.test/assets/(disensor)/theme.css?version=2';
+
+  assert.equal(hooks.sanitizeSourceUrl(url), safeUrl);
+
+  const token = {
+    name: '--theme',
+    value: '#123456',
+    selector: ':root',
+    href: url,
+    conditions: [],
+    important: false,
+    sheet: 0,
+    effective: true,
+    effectiveValue: '#123456'
+  };
+  const json = hooks.buildPaletteJson({
+    url,
+    title: 'Tema',
+    elementsScanned: 1,
+    truncated: false,
+    colors: [],
+    rootTokens: [token]
+  });
+  const css = hooks.buildCssVariables([], [token], { url });
+  const source = hooks.tokenSourceText(token);
+
+  for (const output of [json, css, source]) {
+    assert.ok(!output.includes(pathToken), output);
+    assert.ok(output.includes('(disensor)'), output);
+  }
+});
+
+test('batas kedalaman aturan CSS menandai cascade tidak lengkap', () => {
+  let nested = styleRule(':root', { '--deep': '#123456' });
+  for (let i = 0; i < 7; i++) nested = groupRule(0, [nested]);
+
+  const tokens = tokensWith(
+    [{ cssRules: [nested] }],
+    { computed: { '--deep': '#123456' } }
+  );
+
+  sameValue(tokens.map((token) => token.name), ['--deep']);
+  sameValue(tokens.map((token) => token.effective), [null]);
+  sameValue(tokens.map((token) => hooks.tokenStatusLabel(token)), ['kandidat']);
+});
+
 test('UI daftar token menampilkan label status, kondisi, dan sumber', () => {
   const panel = loadColorPanel({ matchMedia: () => ({ matches: true }) });
   const doc = new StubDocument();
