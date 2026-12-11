@@ -485,6 +485,20 @@ test('ekspor CSS tidak mengekspor token yang tidak berlaku pada :root', () => {
   assert.ok(css.includes('--bg: #000000;  <- html.dark · stylesheet #1 · tidak berlaku'));
 });
 
+test('stylesheet yang tidak dapat dibaca membuat status cascade tetap kandidat', () => {
+  const blocked = {};
+  Object.defineProperty(blocked, 'cssRules', {
+    get() { throw new Error('SecurityError: stylesheet lintas asal'); }
+  });
+  const tokens = tokensWith([
+    { cssRules: [styleRule(':root', { '--visible': '#123456' })] },
+    blocked
+  ], { computed: { '--visible': '#123456' } });
+
+  sameValue(tokens.map((t) => t.effective), [null]);
+  sameValue(tokens.map((t) => hooks.tokenStatusLabel(t)), ['kandidat']);
+});
+
 test('deklarasi :root identik tidak diklaim sebagai pemenang cascade tanpa bukti', () => {
   const tokens = tokensWith([
     { cssRules: [styleRule(':root', { '--same': '#123456' }), styleRule(':root', { '--same': '#123456' })] }
@@ -497,7 +511,7 @@ test('ekspor palet menyensor URL halaman, URL stylesheet, selector, dan nilai to
   const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk';
   const token = {
     name: '--brand-token', value: jwt,
-    selector: ':root[data-token="private-value"]',
+    selector: ':root[data-token="private-value"]#access-token',
     href: 'https://cdn.test/theme.css?access_token=abc123&v=2',
     conditions: [{ kind: 'media', text: '(min-width: 600px)' }],
     important: false, sheet: 0, effective: true, effectiveValue: jwt
@@ -509,7 +523,7 @@ test('ekspor palet menyensor URL halaman, URL stylesheet, selector, dan nilai to
   const json = hooks.buildPaletteJson(scan);
   const css = hooks.buildCssVariables([], [token], { url: scan.url });
   const source = hooks.tokenSourceText(token);
-  for (const secret of [jwt, 'abc123', 'page-secret', 'fragment-secret', 'private-value']) {
+  for (const secret of [jwt, 'abc123', 'page-secret', 'fragment-secret', 'private-value', 'access-token']) {
     assert.ok(!json.includes(secret), 'JSON membocorkan ' + secret + ': ' + json);
     assert.ok(!css.includes(secret), 'CSS membocorkan ' + secret + ': ' + css);
     assert.ok(!source.includes(secret), 'Sumber membocorkan ' + secret + ': ' + source);
