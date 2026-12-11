@@ -840,13 +840,20 @@ const BASE_STYLE = {
   stroke: 'none'
 };
 
-/** CSSStyleDeclaration sederhana untuk menguji pembacaan token :root inline. */
-function makeStyleDeclaration(values) {
+/**
+ * CSSStyleDeclaration sederhana untuk menguji pembacaan token :root.
+ * `important` adalah daftar nama properti yang memakai !important.
+ */
+function makeStyleDeclaration(values, important) {
   const names = Object.keys(values);
+  const priority = new Set(important || []);
   const decl = {
     length: names.length,
     getPropertyValue(name) {
       return Object.prototype.hasOwnProperty.call(values, name) ? values[name] : '';
+    },
+    getPropertyPriority(name) {
+      return priority.has(name) ? 'important' : '';
     }
   };
   names.forEach((name, i) => {
@@ -856,16 +863,20 @@ function makeStyleDeclaration(values) {
 }
 
 /** Objek aturan CSS tiruan untuk menguji walkCssRules(). */
-function styleRule(selectorText, values) {
-  return { type: 1, selectorText, style: makeStyleDeclaration(values || {}) };
+function styleRule(selectorText, values, important) {
+  return { type: 1, selectorText, style: makeStyleDeclaration(values || {}, important) };
 }
 
-function groupRule(type, cssRules) {
-  return { type, cssRules };
+/**
+ * Aturan grup tiruan. `extra` meniru properti CSSOM aturan sungguhan
+ * (conditionText, containerQuery, name, constructor, dan sejenisnya).
+ */
+function groupRule(type, cssRules, extra) {
+  return Object.assign({ type, cssRules }, extra || {});
 }
 
-function importRule(styleSheet) {
-  const rule = { type: 3 };
+function importRule(styleSheet, extra) {
+  const rule = Object.assign({ type: 3 }, extra || {});
   Object.defineProperty(rule, 'styleSheet', {
     enumerable: true,
     get() {
@@ -986,9 +997,19 @@ function createWindow(doc, options) {
     isSecureContext: true,
     // Opsi noCssEscape menguji jalur fallback escId() di content.js.
     CSS: opts.noCssEscape ? undefined : { escape: cssEscape },
+    // Opsi matchMedia / cssSupports meniru evaluasi kondisi @media dan
+    // @supports; tanpa keduanya kondisi dianggap tidak dapat dievaluasi.
+    matchMedia: opts.matchMedia,
     getComputedStyle(el) {
       if (!el || el.nodeType !== 1) return Object.assign({}, BASE_STYLE);
-      return Object.assign({}, BASE_STYLE, el.computed || {});
+      const own = el.computed || {};
+      const style = Object.assign({}, BASE_STYLE, own);
+      // Custom property pada computed style (nilai efektif menurut kaskade).
+      if (!opts.noComputedCustomProps) {
+        style.getPropertyValue = (name) =>
+          Object.prototype.hasOwnProperty.call(own, name) ? String(own[name]) : '';
+      }
+      return style;
     },
     setTimeout(fn, ms, ...args) {
       const id = setTimeout(() => {
@@ -1085,8 +1106,12 @@ function loadContent(options) {
 function loadColorPanel(options) {
   const opts = options || {};
   const doc = new StubDocument({ genericQueries: true });
-  const { win, imageResources } = createWindow(doc);
+  const { win, imageResources } = createWindow(doc, opts);
   if (opts.chrome) win.chrome = opts.chrome;
+  if (opts.cssSupports) {
+    win.CSS = Object.assign({}, win.CSS, { supports: opts.cssSupports });
+  }
+  if (opts.noCssSupports) win.CSS = undefined;
   win.__IC_TEST__ = true;
   const sandbox = vm.createContext(win);
   runScript(sandbox, 'color-data.js');

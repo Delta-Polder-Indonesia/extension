@@ -197,7 +197,7 @@ test('ekspor CSS menulis palet dengan nama warna dan jumlah pemakaian', () => {
   assert.ok(empty.includes('Belum ada warna untuk diekspor'));
 });
 
-test('ekspor CSS melewati nama token tidak valid dan duplikat', () => {
+test('ekspor CSS melewati nama token tidak valid dan menyimpan duplikat sebagai kandidat', () => {
   const css = hooks.buildCssVariables(
     [],
     [
@@ -209,11 +209,305 @@ test('ekspor CSS melewati nama token tidak valid dan duplikat', () => {
     ],
     null
   );
-  assert.ok(css.includes('  --ok: 1;'));
-  assert.ok(!css.includes('--ok: 2;'));
+  // Tanpa informasi kaskade, deklarasi pertama tetap menjadi deklarasi :root.
+  const rootBlock = css.slice(css.indexOf(':root {'), css.indexOf('\n}'));
+  assert.ok(rootBlock.includes('\n  --ok: 1;'));
+  assert.ok(!rootBlock.includes('--ok: 2;'));
+  // Duplikat tidak dibuang: disimpan sebagai kandidat berlabel di luar blok.
+  assert.ok(css.includes('/* Deklarasi lain untuk token yang sama'));
+  assert.ok(css.includes('   --ok: 2;  <-'));
+  // Nama tidak valid tidak pernah diekspor, sebagai deklarasi maupun kandidat.
   assert.ok(!css.includes('bad'));
   assert.ok(!css.includes('--sp ace'));
   assert.ok(!css.includes('--ok;x'));
+});
+
+/* ------------------------------------------- kondisi grup & kaskade :root */
+
+/**
+ * Kumpulkan token :root dengan stub matchMedia / CSS.supports dan nilai
+ * efektif :root (computed) sesuai pilihan penguji.
+ */
+function tokensWith(sheets, options) {
+  const opts = options || {};
+  const panel = loadColorPanel(opts);
+  const doc = new StubDocument();
+  doc.styleSheets = sheets;
+  if (opts.computed) doc.documentElement.computed = opts.computed;
+  if (opts.inline) doc.documentElement.style = makeStyleDeclaration(opts.inline);
+  return panel.hooks.collectRootTokens(doc);
+}
+
+test('@media dievaluasi dengan matchMedia; kondisi tidak aktif dilewati', () => {
+  const seen = [];
+  const tokens = tokensWith([
+    {
+      cssRules: [
+        styleRule(':root', { '--a': '#111111' }),
+        groupRule(4, [styleRule(':root', { '--b': '#222222' })], { conditionText: '(min-width: 600px)' }),
+        groupRule(4, [styleRule(':root', { '--c': '#333333' })], { conditionText: '(prefers-color-scheme: dark)' }),
+        groupRule(4, [styleRule(':root', { '--d': '#444444' })], { conditionText: 'screen' }),
+        groupRule(4, [styleRule(':root', { '--e': '#555555' })], { conditionText: '' }),
+        groupRule(4, [styleRule(':root', { '--f': '#666666' })], { media: { mediaText: 'print' } })
+      ]
+    }
+  ], { matchMedia: (text) => { seen.push(text); return { matches: text !== '(prefers-color-scheme: dark)' && text !== 'print' }; } });
+
+  sameValue(tokens.map((t) => t.name), ['--a', '--b', '--d', '--e']);
+  sameValue(seen, ['(min-width: 600px)', '(prefers-color-scheme: dark)', 'screen', 'print']);
+  sameValue(tokens[1].conditions, [{ kind: 'media', text: '(min-width: 600px)', active: true }]);
+  // Tanpa kueri, @media selalu berlaku dan matchMedia tidak dipanggil.
+  sameValue(tokens[3].conditions, [{ kind: 'media', text: '', active: true }]);
+});
+
+test('@supports dievaluasi dengan CSS.supports; kondisi tidak aktif dilewati', () => {
+  const seen = [];
+  const tokens = tokensWith([
+    {
+      cssRules: [
+        groupRule(12, [styleRule(':root', { '--a': '#111111' })], { conditionText: '(display: grid)' }),
+        groupRule(12, [styleRule(':root', { '--b': '#222222' })], { conditionText: '(display: nonsense)' }),
+        groupRule(12, [styleRule(':root', { '--c': '#333333' })], { constructor: { name: 'CSSSupportsRule' }, conditionText: 'not (display: grid)' })
+      ]
+    }
+  ], { cssSupports: (text) => { seen.push(text); return text !== '(display: nonsense)'; } });
+
+  sameValue(tokens.map((t) => t.name), ['--a', '--c']);
+  sameValue(seen, ['(display: grid)', '(display: nonsense)', 'not (display: grid)']);
+  sameValue(tokens[0].conditions, [{ kind: 'supports', text: '(display: grid)', active: true }]);
+});
+
+test('@container tidak dievaluasi dengan matchMedia dan tetap menjadi kandidat', () => {
+  let mediaCalls = 0;
+  const tokens = tokensWith([
+    {
+      cssRules: [
+        groupRule(0, [styleRule(':root', { '--a': '#111111' })], {
+          constructor: { name: 'CSSContainerRule' },
+          containerName: 'card',
+          containerQuery: '(min-width: 400px)',
+          conditionText: '(min-width: 400px)'
+        }),
+        // Tanpa nama konstruktor: dikenali dari properti containerQuery.
+        groupRule(0, [styleRule(':root', { '--b': '#222222' })], { containerQuery: '(min-width: 900px)' })
+      ]
+    }
+  ], { matchMedia: () => { mediaCalls++; return { matches: true }; }, computed: { '--a': '#111111', '--b': '#222222' } });
+
+  assert.equal(mediaCalls, 0);
+  sameValue(tokens.map((t) => t.name), ['--a', '--b']);
+  sameValue(tokens[0].conditions, [{ kind: 'container', text: '(min-width: 400px)', active: null }]);
+  assert.equal(tokens[0].effective, null);
+  assert.equal(hooks.tokenStatusLabel(tokens[0]), 'kandidat');
+});
+
+test('kondisi yang tidak dapat dievaluasi tidak membuat deklarasi dilewati', () => {
+  // Tanpa matchMedia dan tanpa CSS.supports.
+  const tokens = tokensWith([
+    {
+      cssRules: [
+        groupRule(4, [styleRule(':root', { '--a': '#111111' })], { conditionText: '(min-width: 600px)' }),
+        groupRule(12, [styleRule(':root', { '--b': '#222222' })], { conditionText: '(display: grid)' }),
+        groupRule(0, [styleRule(':root', { '--c': '#333333' })], { constructor: { name: 'CSSScopeRule' }, start: '(.card)' }),
+        groupRule(0, [styleRule(':root', { '--d': '#444444' })], { constructor: { name: 'CSSStartingStyleRule' } })
+      ]
+    }
+  ], { computed: { '--a': '#111111', '--b': '#222222', '--c': '#333333', '--d': '#444444' } });
+
+  sameValue(tokens.map((t) => t.name), ['--a', '--b', '--c', '--d']);
+  sameValue(tokens.map((t) => t.effective), [null, null, null, null]);
+  sameValue(tokens.map((t) => t.conditions.map((c) => c.kind)), [['media'], ['supports'], ['scope'], ['starting-style']]);
+});
+
+test('grup bersarang: kondisi luar yang tidak aktif menutup seluruh isinya', () => {
+  let supportsCalls = 0;
+  const tokens = tokensWith([
+    {
+      cssRules: [
+        groupRule(4, [
+          groupRule(12, [styleRule(':root', { '--x': '#111111' })], { conditionText: '(display: grid)' })
+        ], { conditionText: '(prefers-color-scheme: dark)' }),
+        groupRule(4, [
+          groupRule(12, [styleRule(':root', { '--y': '#222222' })], { conditionText: '(display: grid)' })
+        ], { conditionText: 'screen' })
+      ]
+    }
+  ], {
+    matchMedia: (text) => ({ matches: text === 'screen' }),
+    cssSupports: () => { supportsCalls++; return true; }
+  });
+
+  sameValue(tokens.map((t) => t.name), ['--y']);
+  // Aturan di dalam @media yang tidak aktif tidak dievaluasi sama sekali.
+  assert.equal(supportsCalls, 1);
+  sameValue(tokens[0].conditions, [
+    { kind: 'media', text: 'screen', active: true },
+    { kind: 'supports', text: '(display: grid)', active: true }
+  ]);
+});
+
+test('@import dengan media tidak aktif dilewati; sumber stylesheet dicatat', () => {
+  const dark = { href: 'https://cdn.test/gelap.css', cssRules: [styleRule(':root', { '--gelap': '#000000' })] };
+  const light = { href: 'https://cdn.test/terang.css', cssRules: [styleRule(':root', { '--terang': '#ffffff' })] };
+  const tokens = tokensWith([
+    {
+      href: 'https://situs.test/utama.css',
+      cssRules: [
+        importRule(dark, { media: { mediaText: '(prefers-color-scheme: dark)' } }),
+        importRule(light, { media: { mediaText: 'screen' } }),
+        importRule({ cssRules: [styleRule(':root', { '--tanpa-media': '#123456' })] })
+      ]
+    }
+  ], { matchMedia: (text) => ({ matches: text === 'screen' }) });
+
+  sameValue(tokens.map((t) => t.name), ['--terang', '--tanpa-media']);
+  assert.equal(tokens[0].href, 'https://cdn.test/terang.css');
+  assert.equal(tokens[0].sheet, 0);
+  sameValue(tokens[0].conditions, [{ kind: 'media', text: 'screen', active: true }]);
+  // Tanpa href sendiri, sumber tetap menunjuk stylesheet yang mengimpor.
+  assert.equal(tokens[1].href, 'https://situs.test/utama.css');
+});
+
+test('deklarasi kembar tidak dibuang; nilai efektif ditentukan oleh kaskade', () => {
+  const tokens = tokensWith([
+    {
+      href: 'https://situs.test/utama.css',
+      cssRules: [
+        styleRule(':root', { '--bg': '#ffffff' }),
+        styleRule(':root', { '--bg': '#000000' }),
+        styleRule('html[data-theme="dark"]', { '--bg': '#111111' }, ['--bg']),
+        groupRule(0, [styleRule(':root', { '--fg': '#eeeeee' })], { constructor: { name: 'CSSLayerBlockRule' }, name: 'tema' })
+      ]
+    }
+  ], { computed: { '--bg': '#111111', '--fg': '#eeeeee' } });
+
+  // Ketiga deklarasi --bg tetap ada dalam urutan sumber.
+  sameValue(tokens.map((t) => t.name), ['--bg', '--bg', '--bg', '--fg']);
+  sameValue(tokens.map((t) => t.value), ['#ffffff', '#000000', '#111111', '#eeeeee']);
+  sameValue(tokens.map((t) => t.effective), [false, false, true, true]);
+  sameValue(tokens.map((t) => t.important), [false, false, true, false]);
+  sameValue(tokens.map((t) => t.effectiveValue), ['#111111', '#111111', '#111111', '#eeeeee']);
+  sameValue(tokens[3].conditions, [{ kind: 'layer', text: 'tema', active: true }]);
+  sameValue(tokens.map((t) => hooks.tokenStatusLabel(t)), ['tertimpa', 'tertimpa', 'efektif', 'efektif']);
+  assert.equal(tokens[0].href, 'https://situs.test/utama.css');
+  assert.equal(tokens[0].sheet, 0);
+});
+
+test('selector yang tidak cocok dengan <html> saat ini ditandai tidak berlaku', () => {
+  const tokens = tokensWith([
+    { cssRules: [styleRule('html.dark', { '--bg': '#000000' }), styleRule(':root', { '--fg': '#111111' })] }
+  ], { computed: { '--fg': '#111111' } });
+
+  sameValue(tokens.map((t) => t.effective), [false, true]);
+  assert.equal(tokens[0].effectiveValue, '');
+  sameValue(tokens.map((t) => hooks.tokenStatusLabel(t)), ['tidak berlaku', 'efektif']);
+});
+
+test('nilai efektif yang tidak sama dengan deklarasi mana pun membuat semua kandidat', () => {
+  const tokens = tokensWith([
+    { cssRules: [styleRule(':root', { '--a': 'var(--brand)' }), styleRule(':root', { '--b': 'red' })] }
+  ], { computed: { '--a': '#ff0000', '--b': 'red' } });
+
+  // var() sudah disubstitusi browser: tidak ada deklarasi yang dapat dipastikan
+  // sebagai pemenang, jadi keduanya tetap kandidat.
+  sameValue(tokens.map((t) => t.effective), [null, true]);
+  assert.equal(tokens[0].effectiveValue, '#ff0000');
+  sameValue(tokens.map((t) => hooks.tokenStatusLabel(t)), ['kandidat', 'efektif']);
+});
+
+test('tanpa kaskade yang dapat dievaluasi, semua deklarasi tetap kandidat', () => {
+  const tokens = tokensWith([
+    { cssRules: [styleRule(':root', { '--a': '#111111' }), styleRule(':root', { '--a': '#222222' })] }
+  ], { noComputedCustomProps: true });
+
+  sameValue(tokens.map((t) => t.effective), [null, null]);
+  sameValue(tokens.map((t) => t.effectiveValue), [null, null]);
+  sameValue(tokens.map((t) => hooks.tokenStatusLabel(t)), ['kandidat', 'kandidat']);
+});
+
+test('gaya inline <html> ikut dievaluasi terhadap nilai efektif', () => {
+  const tokens = tokensWith([
+    { cssRules: [styleRule(':root', { '--a': '#111111' })] }
+  ], { inline: { '--a': '#222222' }, computed: { '--a': '#222222' } });
+
+  sameValue(tokens.map((t) => t.selector), [':root (inline)', ':root']);
+  sameValue(tokens.map((t) => t.effective), [true, false]);
+  assert.equal(tokens[0].sheet, -1);
+  assert.equal(hooks.tokenSourceText(tokens[0]), ':root (inline) · gaya inline <html> · efektif');
+});
+
+test('ekspor CSS memakai nilai efektif dan menyimpan deklarasi lain sebagai kandidat', () => {
+  const tokens = tokensWith([
+    {
+      href: 'https://situs.test/utama.css',
+      cssRules: [
+        styleRule(':root', { '--bg': '#ffffff' }),
+        groupRule(4, [styleRule(':root', { '--bg': '#000000' })], { conditionText: '(prefers-color-scheme: dark)' }),
+        styleRule('html[data-theme="dark"]', { '--bg': '#111111' }, ['--bg']),
+        styleRule(':root', { '--fg': 'var(--brand)' })
+      ]
+    }
+  ], { matchMedia: () => ({ matches: false }), computed: { '--bg': '#111111', '--fg': '#ff0000' } });
+
+  const css = hooks.buildCssVariables([], tokens, { url: 'https://situs.test/' });
+  const rootBlock = css.slice(css.indexOf(':root {'), css.indexOf('\n}'));
+  // Nilai efektif :root yang diekspor; deklarasi yang tidak aktif tidak ikut.
+  assert.ok(rootBlock.includes('\n  --bg: #111111;'));
+  assert.ok(!rootBlock.includes('#ffffff'));
+  assert.ok(!rootBlock.includes('#000000'));
+  // Nilai efektif yang tidak berasal dari deklarasi terbaca ditandai.
+  assert.ok(rootBlock.includes('\n  --fg: #ff0000; /* nilai efektif :root (dihitung browser) */'));
+  // Deklarasi yang tertimpa tetap dicatat sebagai kandidat dengan sumbernya.
+  const others = css.slice(css.indexOf('/* Deklarasi lain'));
+  assert.ok(others.includes('--bg: #ffffff;  <- :root · https://situs.test/utama.css · tertimpa'));
+  // Deklarasi efektif tidak ikut dicatat sebagai kandidat.
+  assert.ok(!others.includes('--bg: #111111 !important;'));
+  assert.ok(others.includes('--fg: var(--brand);  <- :root · https://situs.test/utama.css · kandidat'));
+  assert.ok(others.trim().endsWith('*/'));
+  // Blok :root tidak diikuti deklarasi kandidat yang dapat mengubah nilainya.
+  assert.ok(!/\n\s*--bg:\s*#ffffff;/.test(css.slice(css.indexOf('\n}') + 2, css.indexOf('/* Deklarasi lain'))));
+});
+
+test('ekspor CSS tidak mengekspor token yang tidak berlaku pada :root', () => {
+  const tokens = tokensWith([
+    { cssRules: [styleRule('html.dark', { '--bg': '#000000' })] }
+  ], { computed: {} });
+
+  const css = hooks.buildCssVariables([], tokens, null);
+  const rootBlock = css.slice(css.indexOf(':root {'), css.indexOf('\n}'));
+  assert.ok(!rootBlock.includes('--bg'));
+  assert.ok(css.includes('--bg: #000000;  <- html.dark · stylesheet #1 · tidak berlaku'));
+});
+
+test('UI daftar token menampilkan label status, kondisi, dan sumber', () => {
+  const panel = loadColorPanel({ matchMedia: () => ({ matches: true }) });
+  const doc = new StubDocument();
+  doc.styleSheets = [
+    {
+      href: 'https://situs.test/utama.css',
+      cssRules: [
+        styleRule(':root', { '--bg': '#ffffff' }),
+        groupRule(4, [styleRule(':root', { '--bg': '#000000' })], { conditionText: '(min-width: 600px)' })
+      ]
+    }
+  ];
+  doc.documentElement.computed = { '--bg': '#000000' };
+  const scan = panel.hooks.scanPagePalette(doc);
+  const state = panel.hooks.getState();
+  panel.hooks.open();
+  state.built = true;
+  state.lastScan = scan;
+  panel.hooks.renderPalette();
+  const html = panel.hooks.getEls().paletBody.innerHTML;
+
+  assert.ok(html.includes('--bg <span class="icc-muted">tertimpa</span>'), html);
+  assert.ok(html.includes('--bg <span class="icc-muted">efektif</span>'), html);
+  assert.ok(html.includes('#ffffff · :root'), html);
+  assert.ok(html.includes('#000000 · :root · @media (min-width: 600px)'), html);
+  assert.ok(html.includes('title=":root · https://situs.test/utama.css · tertimpa"'), html);
+  assert.ok(html.includes('title=":root · @media (min-width: 600px) · https://situs.test/utama.css · efektif"'), html);
+  // Nilai dengan karakter HTML tetap di-escape.
+  assert.ok(!html.includes('<script'));
 });
 
 /* --------------------------------------------------------- palet halaman */
