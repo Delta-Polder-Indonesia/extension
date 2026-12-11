@@ -453,7 +453,11 @@ test('ekspor CSS memakai nilai efektif dan menyimpan deklarasi lain sebagai kand
         styleRule(':root', { '--fg': 'var(--brand)' })
       ]
     }
-  ], { matchMedia: () => ({ matches: false }), computed: { '--bg': '#111111', '--fg': '#ff0000' } });
+  ], {
+    matchMedia: () => ({ matches: false }),
+    computed: { '--bg': '#111111', '--fg': '#ff0000' },
+    matchesRoot: (selector) => selector === ':root' || selector === 'html' || selector === 'html[data-theme="dark"]'
+  });
 
   const css = hooks.buildCssVariables([], tokens, { url: 'https://situs.test/' });
   const rootBlock = css.slice(css.indexOf(':root {'), css.indexOf('\n}'));
