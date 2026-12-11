@@ -1207,6 +1207,7 @@
   }
 
   function sanitizeSourceUrl(value) {
+    var previousPathSegment = '';
     return String(value || '')
       .replace(/([?&#])([^?&#=\s]+)=([^&#\s]*)/g, function (match, sep, name, raw) {
         var decodedName = name;
@@ -1215,12 +1216,14 @@
         try { decodedValue = decodeURIComponent(raw.replace(/\+/g, ' ')); } catch (err) {}
         return sourceNameIsSecret(decodedName) || sourceLooksSecret(decodedValue) ? sep + name + '=' + SOURCE_REDACTED : match;
       })
-      // Token kredensial dapat ditempatkan sebagai segmen path CDN/API.
-      // Segmen URL biasa tetap dipertahankan.
-      .replace(/(^|\/)([^/?#\s]+)(?=\/|[?#]|$)/g, function (match, slash, segment) {
+      // Token dapat muncul langsung sebagai segmen path, atau sebagai nilai
+      // setelah segmen bernama token/access_token/session dan sejenisnya.
+      .replace(/(^|\/)([^/?#\s]+)/g, function (match, slash, segment) {
         var decoded = segment;
         try { decoded = decodeURIComponent(segment); } catch (err) {}
-        return sourceLooksSecret(decoded) ? slash + SOURCE_REDACTED : match;
+        var redact = sourceLooksSecret(decoded) || sourceNameIsSecret(previousPathSegment);
+        previousPathSegment = decoded;
+        return redact ? slash + SOURCE_REDACTED : match;
       })
       .replace(/(\/\/[^/?#\s]*:)([^@/?#\s]+)(@)/g, '$1' + SOURCE_REDACTED + '$3');
   }
