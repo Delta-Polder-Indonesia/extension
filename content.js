@@ -407,19 +407,20 @@
     var out = [];
     for (var i = 0; i < el.classList.length && out.length < (max || 3); i++) {
       var c = el.classList[i];
-      if (c && /^[A-Za-z0-9_-]+$/.test(c)) out.push(c);
+      if (c && /^[A-Za-z0-9_-]+$/.test(c) && !isSensitiveIdentifier(c)) out.push(c);
     }
     return out;
   }
 
   function tagLabel(el) {
     var tag = localTag(el);
+    var id = el.id && !isSensitiveIdentifier(el.id) ? el.id : '';
     var label = tag;
-    if (el.id) label += '#' + el.id;
+    if (id) label += '#' + id;
     var classes = cssClassList(el, 3);
     if (classes.length) label += '.' + classes.join('.');
     if (label.length > 64) {
-      label = tag + (el.id ? '#' + el.id : '');
+      label = tag + (id ? '#' + id : '');
       if (classes.length) label += '.' + classes[0] + '...';
     }
     return label;
@@ -539,12 +540,22 @@
    * kolom kredensial, dan nilai berbentuk token disensor; parameter URL
    * bernama rahasia disensor di dalam URL. Atribut lain tidak berubah.
    */
+  function isSensitiveIdentifier(value) {
+    return isSecretName(value) || looksSecret(value);
+  }
+
   function safeAttrValue(el, name, raw) {
     var value = raw === null || raw === undefined ? '' : String(raw);
     var lower = String(name).toLowerCase();
     if (isSecretName(lower)) return REDACTED;
+    if (lower === 'id' && isSensitiveIdentifier(value)) return REDACTED;
+    if (lower === 'class') {
+      value = value.split(/\s+/).map(function (part) {
+        return isSensitiveIdentifier(part) ? REDACTED : part;
+      }).join(' ');
+    }
     if (isValueAttr(el, lower) && isSecretField(el)) return REDACTED;
-    if ((lower.indexOf('data-') === 0 || hasOwn(SECRET_VALUE_ATTRS, lower)) && looksSecret(value)) return REDACTED;
+    if (looksSecret(value)) return REDACTED;
     return scrubUrl(value);
   }
 
@@ -605,7 +616,7 @@
     var special = [];
     for (var i = 0; i < el.classList.length; i++) {
       var c = el.classList[i];
-      if (!c) continue;
+      if (!c || isSensitiveIdentifier(c)) continue;
       if (/^[A-Za-z0-9_-]+$/.test(c)) safe.push(c);
       else special.push(c);
     }
@@ -616,7 +627,7 @@
   // bila ada saudara dengan tag yang sama.
   function segmentFor(el) {
     var seg = localTag(el);
-    if (el.id) return '#' + escId(el.id);
+    if (el.id && !isSensitiveIdentifier(el.id)) return '#' + escId(el.id);
     var classes = selectorClasses(el, 3);
     if (classes.length) seg += '.' + classes.map(escId).join('.');
     var sibs = sameTagSiblings(el);
@@ -682,7 +693,7 @@
     var direct = [];
     var i;
 
-    if (el.id) {
+    if (el.id && !isSensitiveIdentifier(el.id)) {
       direct.push('#' + escId(el.id));
       if (tag) direct.push(tag + '#' + escId(el.id));
     }
@@ -701,7 +712,7 @@
 
     var classes = el.classList;
     for (i = 0; classes && i < classes.length; i++) {
-      if (classes[i] && classIsUnique(classes[i], el)) {
+      if (classes[i] && !isSensitiveIdentifier(classes[i]) && classIsUnique(classes[i], el)) {
         var cls = '.' + escId(classes[i]);
         return isUnique(cls, el) ? cls : null;
       }
@@ -755,7 +766,7 @@
   }
 
   function hasSimpleId(el) {
-    return !!(el.id && /^[A-Za-z_][\w.-]*$/.test(el.id));
+    return !!(el.id && !isSensitiveIdentifier(el.id) && /^[A-Za-z_][\w.-]*$/.test(el.id));
   }
 
   /**
