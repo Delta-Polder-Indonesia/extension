@@ -266,7 +266,8 @@ function closest(el, selector) {
 
 /* ----------------------------------------------------------------- node */
 
-function makeClassList() {
+// classList yang mencerminkan perubahannya ke atribut class (seperti DOM).
+function makeClassList(owner) {
   const list = [];
   const api = {
     add(...names) {
@@ -309,8 +310,36 @@ function makeClassList() {
   function sync() {
     for (let i = 0; i < list.length; i++) api[i] = list[i];
     for (let i = list.length; api[i] !== undefined; i++) delete api[i];
+    if (owner) owner.syncClassAttribute();
   }
   return api;
+}
+
+const VOID_TAGS = {
+  area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1, input: 1,
+  link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1
+};
+
+function escapeAttr(value) {
+  return String(value).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/\u00a0/g, '&nbsp;');
+}
+
+function escapeText(value) {
+  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\u00a0/g, '&nbsp;');
+}
+
+// Serialisasi HTML sederhana (cukup untuk menguji outerHTML dan sanitasi).
+function serializeNode(node) {
+  const tag = node.localName;
+  let open = '<' + tag;
+  for (const attr of node.attributes) open += ' ' + attr.name + '="' + escapeAttr(attr.value) + '"';
+  if (node.namespaceURI === HTML_NS && VOID_TAGS[tag]) return open + '>';
+  let inner = '';
+  for (const child of node.childNodes) {
+    if (child.nodeType === 1) inner += serializeNode(child);
+    else if (child.nodeType === 3) inner += escapeText(child.nodeValue);
+  }
+  return open + '>' + inner + '</' + tag + '>';
 }
 
 class StubElement {
@@ -322,8 +351,12 @@ class StubElement {
     // mempertahankan huruf seperti saat dibuat (linearGradient, clipPath).
     this.localName = this.namespaceURI === HTML_NS ? String(tagName).toLowerCase() : String(tagName);
     this.tagName = this.namespaceURI === HTML_NS ? String(tagName).toUpperCase() : String(tagName);
-    this.attributes = new Map();
-    this.classList = makeClassList();
+    // _attrs adalah sumber kebenaran; `attributes` adalah tampilan array-like
+    // (seperti NamedNodeMap) yang dipakai content.js.
+    this._attrs = new Map();
+    this.attributes = [];
+    this._syncingClass = false;
+    this.classList = makeClassList(this);
     this.children = [];
     this.childNodes = [];
     this.parentElement = null;
@@ -350,11 +383,11 @@ class StubElement {
   }
 
   get id() {
-    return this.attributes.has('id') ? this.attributes.get('id') : '';
+    return this._attrs.has('id') ? this._attrs.get('id') : '';
   }
 
   set id(value) {
-    this.attributes.set('id', String(value));
+    this.setAttribute('id', value);
   }
 
   get className() {
@@ -362,7 +395,7 @@ class StubElement {
   }
 
   set className(value) {
-    this.classList.reset(value);
+    this.setAttribute('class', value);
   }
 
   get textContent() {
@@ -401,22 +434,76 @@ class StubElement {
     return node === this.ownerDocument.documentElement;
   }
 
+  _setAttrRaw(name, value) {
+    this._attrs.set(name, value);
+    const index = this.attributes.findIndex((a) => a.name === name);
+    const attr = { name, value };
+    if (index >= 0) this.attributes[index] = attr;
+    else this.attributes.push(attr);
+  }
+
+  /** Dipanggil classList setelah berubah: tulis nilai baru ke atribut class. */
+  syncClassAttribute() {
+    if (this._syncingClass) return;
+    this._syncingClass = true;
+    try {
+      this._setAttrRaw('class', this.className);
+    } finally {
+      this._syncingClass = false;
+    }
+  }
+
   setAttribute(name, value) {
-    this.attributes.set(name, String(value));
-    if (name === 'class') this.classList.reset(value);
+    const text = String(value);
+    this._setAttrRaw(name, text);
+    if (name === 'class' && !this._syncingClass) {
+      this._syncingClass = true;
+      try {
+        this.classList.reset(text);
+      } finally {
+        this._syncingClass = false;
+      }
+    }
   }
 
   getAttribute(name) {
-    return this.attributes.has(name) ? this.attributes.get(name) : null;
+    return this._attrs.has(name) ? this._attrs.get(name) : null;
   }
 
   hasAttribute(name) {
-    return this.attributes.has(name);
+    return this._attrs.has(name);
   }
 
   removeAttribute(name) {
-    this.attributes.delete(name);
-    if (name === 'class') this.classList.reset('');
+    this._attrs.delete(name);
+    const index = this.attributes.findIndex((a) => a.name === name);
+    if (index >= 0) this.attributes.splice(index, 1);
+    if (name === 'class' && !this._syncingClass) {
+      this._syncingClass = true;
+      try {
+        this.classList.reset('');
+      } finally {
+        this._syncingClass = false;
+      }
+    }
+  }
+
+  cloneNode(deep) {
+    const copy = new StubElement(this.ownerDocument, this.localName, this.namespaceURI);
+    for (const attr of this.attributes) copy.setAttribute(attr.name, attr.value);
+    copy.computed = this.computed;
+    copy.rect = this.rect;
+    if (deep) {
+      for (const child of this.childNodes) {
+        if (child.nodeType === 1) copy.appendChild(child.cloneNode(true));
+        else if (child.nodeType === 3) copy.appendChild(this.ownerDocument.createTextNode(child.nodeValue));
+      }
+    }
+    return copy;
+  }
+
+  get outerHTML() {
+    return serializeNode(this);
   }
 
   appendChild(child) {

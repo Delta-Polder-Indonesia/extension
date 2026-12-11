@@ -426,6 +426,334 @@ test('setiap elemen terpasang menghasilkan selector yang menunjuk tepat dirinya'
   assert.ok(checked >= 16, 'halaman uji harus memuat seluruh elemen');
 });
 
+/* ------------------------------------------------------ atribut sensitif */
+
+/** Buat elemen dengan atribut dan pasang ke dokumen. */
+function withAttrs(document, tag, attrs, parent) {
+  const node = document.createElement(tag);
+  for (const name of Object.keys(attrs || {})) node.setAttribute(name, attrs[name]);
+  (parent || document.body).appendChild(node);
+  return node;
+}
+
+test('nilai input password tidak pernah masuk hasil inspeksi', () => {
+  const { hooks, document } = loadContent();
+  const pw = withAttrs(document, 'input', { type: 'password', name: 'pw', value: 'rahasia-123', placeholder: 'Kata sandi' });
+
+  const block = hooks.attributeBlock(pw);
+  assert.ok(!block.includes('rahasia-123'), block);
+  assert.match(block, /value\s+: \(disensor\)/);
+  // Nama dan petunjuk kolom tetap tersedia: hanya nilainya yang disensor.
+  assert.match(block, /name\s+: pw/);
+  assert.match(block, /placeholder\s+: Kata sandi/);
+
+  const html = hooks.outerHtml(pw).text;
+  assert.ok(!html.includes('rahasia-123'), html);
+  assert.ok(html.includes('value="(disensor)"'), html);
+  assert.ok(html.includes('type="password"'), html);
+});
+
+test('nilai input text biasa dan input hidden non-rahasia tetap disalin', () => {
+  const { hooks, document } = loadContent();
+  const city = withAttrs(document, 'input', { type: 'text', name: 'city', value: 'Medan' });
+  const step = withAttrs(document, 'input', { type: 'hidden', name: 'step', value: '2' });
+
+  const block = hooks.attributeBlock(city);
+  assert.match(block, /value\s+: Medan/);
+  assert.ok(hooks.outerHtml(city).text.includes('value="Medan"'));
+  assert.match(hooks.attributeBlock(step), /value\s+: 2/);
+  assert.ok(hooks.outerHtml(step).text.includes('value="2"'));
+});
+
+test('input hidden pembawa token disensor, parameter form tetap utuh', () => {
+  const { hooks, document } = loadContent();
+  const csrf = withAttrs(document, 'input', { type: 'hidden', name: 'csrf_token', value: 'abc123xyz' });
+  const session = withAttrs(document, 'input', { type: 'hidden', name: 'session_id', value: 'sess-987' });
+
+  assert.ok(!hooks.attributeBlock(csrf).includes('abc123xyz'));
+  assert.ok(!hooks.outerHtml(csrf).text.includes('abc123xyz'));
+  assert.ok(!hooks.attributeBlock(session).includes('sess-987'));
+  assert.ok(!hooks.outerHtml(session).text.includes('sess-987'));
+});
+
+test('atribut data-token, data-secret, data-password, data-api-key disensor', () => {
+  const { hooks, document } = loadContent();
+  const el = withAttrs(document, 'div', {
+    id: 'kotak',
+    'data-token': 'tok-1',
+    'data-secret': 'sec-2',
+    'data-password': 'pw-3',
+    'data-api-key': 'key-4',
+    'data-id': '42',
+    'data-state': 'open'
+  });
+
+  const block = hooks.attributeBlock(el);
+  for (const secret of ['tok-1', 'sec-2', 'pw-3', 'key-4']) assert.ok(!block.includes(secret), block);
+  for (const name of ['data-token', 'data-secret', 'data-password', 'data-api-key']) {
+    assert.match(block, new RegExp(name + '\\s+: \\(disensor\\)'));
+  }
+  // Atribut data-* non-sensitif tetap tersedia.
+  assert.match(block, /data-id\s+: 42/);
+  assert.match(block, /data-state\s+: open/);
+
+  const html = hooks.outerHtml(el).text;
+  for (const secret of ['tok-1', 'sec-2', 'pw-3', 'key-4']) assert.ok(!html.includes(secret), html);
+  assert.ok(html.includes('data-id="42"'), html);
+});
+
+test('nama atribut yang mirip tetapi tidak rahasia tidak ikut disensor', () => {
+  const { hooks, document } = loadContent();
+  assert.equal(hooks.isSecretName('data-author'), false);
+  assert.equal(hooks.isSecretName('data-key'), false);
+  assert.equal(hooks.isSecretName('data-tokens'), true);
+  assert.equal(hooks.isSecretName('data-tokenizer'), false);
+  assert.equal(hooks.isSecretName('data-session'), true);
+  assert.equal(hooks.isSecretName('data-csrf-token'), true);
+  assert.equal(hooks.isSecretName('data-authorization'), true);
+  assert.equal(hooks.isSecretName('data-api-key'), true);
+  assert.equal(hooks.isSecretName('data-apiKey'), true);
+  assert.equal(hooks.isSecretName('data-accessToken'), true);
+  assert.equal(hooks.isSecretName('name'), false);
+  assert.equal(hooks.isSecretName('aria-label'), false);
+  assert.equal(hooks.isSecretName('autocomplete'), false);
+  assert.equal(hooks.isSecretName('contenteditable'), false);
+
+  const el = withAttrs(document, 'div', {
+    'data-author': 'Budi',
+    'data-key': 'item-1',
+    'data-tokenizer': 'word',
+    title: 'Token diskon'
+  });
+  const block = hooks.attributeBlock(el);
+  assert.match(block, /data-author\s+: Budi/);
+  assert.match(block, /data-key\s+: item-1/);
+  assert.match(block, /data-tokenizer\s+: word/);
+  assert.match(block, /title\s+: Token diskon/);
+});
+
+test('nilai berbentuk token disensor walau nama atributnya biasa', () => {
+  const { hooks, document } = loadContent();
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk';
+  const el = withAttrs(document, 'div', {
+    'data-config': jwt,
+    'data-hash': 'd41d8cd98f00b204e9800998ecf8427e',
+    'data-note': 'konfigurasi halaman',
+    'data-code': 'ABC-123'
+  });
+  const block = hooks.attributeBlock(el);
+  assert.ok(!block.includes(jwt), block);
+  assert.ok(!block.includes('d41d8cd98f00b204e9800998ecf8427e'), block);
+  assert.match(block, /data-note\s+: konfigurasi halaman/);
+  assert.match(block, /data-code\s+: ABC-123/);
+
+  assert.equal(hooks.looksSecret(jwt), true);
+  assert.equal(hooks.looksSecret('Bearer abcdefghijklmnopqrstuvwxyz012345'), true);
+  assert.equal(hooks.looksSecret('ghp_abcdefghijklmnopqrstuvwxyz0123456789'), true);
+  assert.equal(hooks.looksSecret('AKIAIOSFODNN7EXAMPLE'), true);
+  assert.equal(hooks.looksSecret('rahasia-123'), false);
+  assert.equal(hooks.looksSecret('ini teks biasa yang cukup panjang'), false);
+  assert.equal(hooks.looksSecret('w-[138px]'), false);
+});
+
+test('konteks kolom: nama, autocomplete, aria-label, dan placeholder', () => {
+  const { hooks, document } = loadContent();
+  const cases = [
+    { type: 'text', name: 'password', value: 'v1' },
+    { type: 'text', name: 'user_password', value: 'v2' },
+    { type: 'text', name: 'kode', autocomplete: 'one-time-code', value: 'v3' },
+    { type: 'text', name: 'card', autocomplete: 'cc-number', value: 'v4' },
+    { type: 'text', name: 'x', 'aria-label': 'Password', value: 'v5' },
+    { type: 'text', name: 'y', placeholder: 'Masukkan kata sandi', value: 'v6' },
+    { type: 'text', name: 'z', placeholder: 'Kode OTP', value: 'v7' },
+    { type: 'text', name: 'cvv', value: 'v8' },
+    { type: 'hidden', name: 'csrf', value: 'v9' },
+    { type: 'hidden', name: '_csrf', value: 'v10' }
+  ];
+  for (const attrs of cases) {
+    const el = withAttrs(document, 'input', attrs);
+    assert.equal(hooks.isSecretField(el), true, JSON.stringify(attrs));
+    assert.ok(!hooks.attributeBlock(el).includes(attrs.value), JSON.stringify(attrs));
+  }
+  const safe = withAttrs(document, 'input', { type: 'email', name: 'email', autocomplete: 'email', value: 'budi@example.test', placeholder: 'Email Anda' });
+  assert.equal(hooks.isSecretField(safe), false);
+  assert.match(hooks.attributeBlock(safe), /value\s+: budi@example\.test/);
+  // Label dan petunjuk bukan rahasia: nilainya tetap disalin.
+  assert.match(hooks.attributeBlock(safe), /placeholder\s+: Email Anda/);
+});
+
+test('parameter URL bernama rahasia disensor, URL lain tidak berubah', () => {
+  const { hooks, document } = loadContent();
+  assert.equal(
+    hooks.scrubUrl('https://x.test/cb?access_token=abc123&state=ok'),
+    'https://x.test/cb?access_token=(disensor)&state=ok'
+  );
+  assert.equal(
+    hooks.scrubUrl('https://cdn.test/a.png?X-Amz-Signature=deadbeef&v=2'),
+    'https://cdn.test/a.png?X-Amz-Signature=(disensor)&v=2'
+  );
+  assert.equal(
+    hooks.scrubUrl('https://x.test/#id_token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc'),
+    'https://x.test/#id_token=(disensor)'
+  );
+  assert.equal(hooks.scrubUrl('https://user:rahasia@x.test/a'), 'https://user:(disensor)@x.test/a');
+  assert.equal(hooks.scrubUrl('https://x.test/a?page=2&sort=asc#top'), 'https://x.test/a?page=2&sort=asc#top');
+  assert.equal(hooks.scrubUrl('/lokal/berkas.pdf'), '/lokal/berkas.pdf');
+
+  const link = withAttrs(document, 'a', { href: 'https://x.test/cb?access_token=abc123&state=ok', 'data-id': '1' });
+  const block = hooks.attributeBlock(link);
+  assert.ok(!block.includes('abc123'), block);
+  assert.match(block, /href\s+: https:\/\/x\.test\/cb\?access_token=\(disensor\)&state=ok/);
+  assert.ok(!hooks.outerHtml(link).text.includes('abc123'));
+});
+
+test('atribut non-sensitif yang diperlukan untuk inspeksi tetap tersedia', () => {
+  const { hooks, document } = loadContent();
+  const el = withAttrs(document, 'img', {
+    id: 'foto',
+    class: 'avatar bulat',
+    role: 'img',
+    src: '/img/foto.png',
+    alt: 'Foto profil',
+    title: 'Profil',
+    'aria-label': 'Foto profil pengguna',
+    'data-testid': 'avatar'
+  });
+  const block = hooks.attributeBlock(el);
+  for (const expected of ['id', 'class', 'role', 'src', 'alt', 'title', 'aria-label', 'data-testid']) {
+    assert.match(block, new RegExp('\\b' + expected + '\\s+: '));
+  }
+  assert.ok(block.includes('/img/foto.png'));
+  assert.ok(block.includes('Foto profil pengguna'));
+});
+
+test('meta csrf-token dan param token disensor; meta deskripsi tetap utuh', () => {
+  const { hooks, document } = loadContent();
+  const meta = withAttrs(document, 'meta', { name: 'csrf-token', content: 'tok-meta-1' });
+  const desc = withAttrs(document, 'meta', { name: 'description', content: 'Halo dunia' });
+  const param = withAttrs(document, 'param', { name: 'token', value: 'tok-param-1' });
+
+  assert.ok(!hooks.outerHtml(meta).text.includes('tok-meta-1'));
+  assert.ok(hooks.outerHtml(meta).text.includes('content="(disensor)"'));
+  assert.ok(hooks.outerHtml(desc).text.includes('content="Halo dunia"'));
+  assert.ok(!hooks.outerHtml(param).text.includes('tok-param-1'));
+});
+
+test('contenteditable berlabel password: teksnya disensor di keluaran HTML', () => {
+  const { hooks, document } = loadContent();
+  const secret = withAttrs(document, 'div', { contenteditable: 'true', role: 'textbox', 'aria-label': 'Password' });
+  secret.textContent = 'hunter2';
+  const note = withAttrs(document, 'div', { contenteditable: 'true', role: 'textbox', 'aria-label': 'Catatan' });
+  note.textContent = 'catatan biasa';
+
+  assert.ok(!hooks.outerHtml(secret).text.includes('hunter2'));
+  assert.ok(hooks.outerHtml(secret).text.includes('(disensor)'));
+  assert.ok(hooks.outerHtml(note).text.includes('catatan biasa'));
+  // Elemen asli di halaman tidak berubah.
+  assert.equal(secret.textContent, 'hunter2');
+});
+
+test('nilai sensitif di elemen bersarang tidak bocor lewat HTML elemen induk', () => {
+  const { hooks, document } = loadContent();
+  const form = withAttrs(document, 'form', { id: 'login', action: '/masuk' });
+  withAttrs(document, 'input', { type: 'password', name: 'pw', value: 'rahasia-123' }, form);
+  withAttrs(document, 'input', { type: 'text', name: 'user', value: 'budi' }, form);
+  const box = withAttrs(document, 'div', { 'data-token': 'tok-bersarang' }, form);
+  box.textContent = 'teks biasa';
+
+  const html = hooks.outerHtml(form).text;
+  assert.ok(!html.includes('rahasia-123'), html);
+  assert.ok(!html.includes('tok-bersarang'), html);
+  assert.ok(html.includes('value="budi"'), html);
+  assert.ok(html.includes('teks biasa'), html);
+  assert.ok(html.includes('id="login"'), html);
+  // Halaman asli tidak dimodifikasi oleh sanitasi.
+  assert.equal(form.querySelector('input').getAttribute('value'), 'rahasia-123');
+  assert.equal(box.getAttribute('data-token'), 'tok-bersarang');
+});
+
+test('textarea kredensial: teks di dalamnya disensor, textarea biasa tetap utuh', () => {
+  const { hooks, document } = loadContent();
+  const secret = withAttrs(document, 'textarea', { name: 'password' });
+  secret.textContent = 'hunter2';
+  const note = withAttrs(document, 'textarea', { name: 'catatan' });
+  note.textContent = 'catatan biasa';
+
+  assert.ok(!hooks.outerHtml(secret).text.includes('hunter2'));
+  assert.ok(hooks.outerHtml(secret).text.includes('(disensor)'));
+  assert.ok(hooks.outerHtml(note).text.includes('catatan biasa'));
+  assert.equal(secret.textContent, 'hunter2');
+});
+
+test('atribut sensitif di dalam SVG disensor pada keluaran aset', () => {
+  const { hooks, document } = loadContent();
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 10 10');
+  svg.setAttribute('data-token', 'tok-svg');
+  document.body.appendChild(svg);
+  const rect = document.createElementNS(SVG_NS, 'rect');
+  rect.setAttribute('data-secret', 'sec-svg');
+  rect.setAttribute('fill', '#ff0000');
+  svg.appendChild(rect);
+
+  const assets = hooks.assetBlock(svg);
+  assert.ok(!assets.includes('tok-svg'), assets);
+  assert.ok(!assets.includes('sec-svg'), assets);
+  assert.ok(assets.includes('fill="#ff0000"'), assets);
+  assert.equal(svg.getAttribute('data-token'), 'tok-svg');
+});
+
+test('nilai sensitif tidak dipakai sebagai kandidat selector', () => {
+  const { hooks, document } = loadContent();
+  const link = withAttrs(document, 'a', { href: 'https://x.test/cb?access_token=abc123', class: 'tautan' });
+  const selector = hooks.buildSelector(link);
+  assert.ok(!selector.includes('abc123'), selector);
+  assert.ok(!selector.includes('access_token'), selector);
+  assertResolves(document, selector, link);
+});
+
+test('hasil akhir clipboard tidak memuat nilai sensitif pada semua mode', () => {
+  const copied = [];
+  const { document, api } = loadContent({ clipboard: { writeText: (text) => { copied.push(text); return Promise.resolve(); } } });
+  const form = withAttrs(document, 'form', { id: 'login' });
+  const pw = withAttrs(document, 'input', { type: 'password', name: 'pw', value: 'rahasia-123' }, form);
+  withAttrs(document, 'input', { type: 'text', name: 'user', value: 'budi' }, form);
+  form.setAttribute('data-token', 'tok-form');
+  const secrets = ['rahasia-123', 'tok-form'];
+
+  const modes = ['lengkap', 'css', 'html', 'tailwind', 'aset'];
+  api.activate();
+  modes.forEach((mode) => {
+    api.setMode(mode);
+    document.dispatch('click', makeEvent('click', { target: pw, clientX: 5, clientY: 5 }));
+  });
+  // Klik elemen induk: nilai sensitif di subtree harus tetap disensor.
+  modes.forEach((mode) => {
+    api.setMode(mode);
+    document.dispatch('click', makeEvent('click', { target: form, clientX: 5, clientY: 5 }));
+  });
+  assert.equal(copied.length, modes.length * 2);
+  copied.forEach((text, index) => {
+    const label = (index < modes.length ? 'input/' : 'form/') + modes[index % modes.length];
+    for (const secret of secrets) assert.ok(!text.includes(secret), label + ': ' + text);
+  });
+  // Mode lengkap untuk input password: atribut non-sensitif tetap ada.
+  assert.match(copied[0], /type\s+: password/);
+  assert.match(copied[0], /name\s+: pw/);
+  assert.match(copied[0], /value\s+: \(disensor\)/);
+  // Mode HTML untuk input password.
+  assert.ok(copied[2].includes('<input type="password" name="pw" value="(disensor)">'), copied[2]);
+  // Mode lengkap untuk form: data-token disensor, nilai non-sensitif di subtree tetap ada.
+  const formLengkap = copied[modes.length];
+  assert.match(formLengkap, /data-token\s+: \(disensor\)/);
+  assert.ok(formLengkap.includes('id="login"'), formLengkap);
+  assert.ok(formLengkap.includes('value="budi"'), formLengkap);
+  // Mode HTML untuk form.
+  const formHtml = copied[modes.length + 2];
+  assert.ok(formHtml.includes('value="(disensor)"'), formHtml);
+  assert.ok(formHtml.includes('value="budi"'), formHtml);
+});
+
 /* ------------------------------------------------------------- clipboard */
 
 test('fallbackCopy memakai <body> bila ada', () => {
