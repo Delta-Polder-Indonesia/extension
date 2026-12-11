@@ -234,6 +234,9 @@ function tokensWith(sheets, options) {
   const doc = new StubDocument();
   doc.styleSheets = sheets;
   if (opts.computed) doc.documentElement.computed = opts.computed;
+  doc.documentElement.matches = typeof opts.matchesRoot === 'function'
+    ? opts.matchesRoot
+    : (selector) => selector === ':root' || selector === 'html';
   if (opts.inline) doc.documentElement.style = makeStyleDeclaration(opts.inline);
   return panel.hooks.collectRootTokens(doc);
 }
@@ -379,7 +382,10 @@ test('deklarasi kembar tidak dibuang; nilai efektif ditentukan oleh kaskade', ()
         groupRule(0, [styleRule(':root', { '--fg': '#eeeeee' })], { constructor: { name: 'CSSLayerBlockRule' }, name: 'tema' })
       ]
     }
-  ], { computed: { '--bg': '#111111', '--fg': '#eeeeee' } });
+  ], {
+    computed: { '--bg': '#111111', '--fg': '#eeeeee' },
+    matchesRoot: (selector) => selector === ':root' || selector === 'html' || selector === 'html[data-theme="dark"]'
+  });
 
   // Ketiga deklarasi --bg tetap ada dalam urutan sumber.
   sameValue(tokens.map((t) => t.name), ['--bg', '--bg', '--bg', '--fg']);
@@ -477,6 +483,41 @@ test('ekspor CSS tidak mengekspor token yang tidak berlaku pada :root', () => {
   const rootBlock = css.slice(css.indexOf(':root {'), css.indexOf('\n}'));
   assert.ok(!rootBlock.includes('--bg'));
   assert.ok(css.includes('--bg: #000000;  <- html.dark · stylesheet #1 · tidak berlaku'));
+});
+
+test('deklarasi :root identik tidak diklaim sebagai pemenang cascade tanpa bukti', () => {
+  const tokens = tokensWith([
+    { cssRules: [styleRule(':root', { '--same': '#123456' }), styleRule(':root', { '--same': '#123456' })] }
+  ], { computed: { '--same': '#123456' } });
+  sameValue(tokens.map((t) => t.effective), [null, null]);
+  sameValue(tokens.map((t) => hooks.tokenStatusLabel(t)), ['kandidat', 'kandidat']);
+});
+
+test('ekspor palet menyensor URL halaman, URL stylesheet, selector, dan nilai token rahasia', () => {
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk';
+  const token = {
+    name: '--brand-token', value: jwt,
+    selector: ':root[data-token="private-value"]',
+    href: 'https://cdn.test/theme.css?access_token=abc123&v=2',
+    conditions: [{ kind: 'media', text: '(min-width: 600px)' }],
+    important: false, sheet: 0, effective: true, effectiveValue: jwt
+  };
+  const scan = {
+    url: 'https://site.test/page?access_token=page-secret#id_token=fragment-secret',
+    title: 'Halaman uji', elementsScanned: 1, truncated: false, colors: [], rootTokens: [token]
+  };
+  const json = hooks.buildPaletteJson(scan);
+  const css = hooks.buildCssVariables([], [token], { url: scan.url });
+  const source = hooks.tokenSourceText(token);
+  for (const secret of [jwt, 'abc123', 'page-secret', 'fragment-secret', 'private-value']) {
+    assert.ok(!json.includes(secret), 'JSON membocorkan ' + secret + ': ' + json);
+    assert.ok(!css.includes(secret), 'CSS membocorkan ' + secret + ': ' + css);
+    assert.ok(!source.includes(secret), 'Sumber membocorkan ' + secret + ': ' + source);
+  }
+  assert.ok(json.includes('access_token=(disensor)'), json);
+  assert.ok(json.includes('id_token=(disensor)'), json);
+  assert.ok(css.includes('access_token=(disensor)'), css);
+  assert.ok(json.includes('"value": "(disensor)"'), json);
 });
 
 test('UI daftar token menampilkan label status, kondisi, dan sumber', () => {
