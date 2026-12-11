@@ -590,7 +590,7 @@ test('batas kedalaman aturan CSS menandai cascade tidak lengkap', () => {
   for (let i = 0; i < 7; i++) nested = groupRule(0, [nested]);
 
   const tokens = tokensWith(
-    [{ cssRules: [nested] }],
+    [{ cssRules: [styleRule(':root', { '--deep': '#123456' }), nested] }],
     { computed: { '--deep': '#123456' } }
   );
 
