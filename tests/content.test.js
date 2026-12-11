@@ -604,6 +604,28 @@ test('posisi panel diingat saat ditutup dan dijepit ulang saat jendela mengecil'
   assert.equal(panel.style.top, '8px');
 });
 
+/* ------------------------------------------------------ tanpa badge halaman */
+
+test('tidak ada badge status di halaman saat mode aktif', () => {
+  const { document, api, hooks } = loadContent();
+  assert.equal(document.querySelector('.ic-badge'), null);
+  assert.equal(document.querySelector('.ic-dot'), null);
+  assert.equal(document.querySelector('.ic-badge-state'), null);
+
+  api.activate();
+  assert.equal(api.isActive(), true);
+  assert.equal(document.querySelector('.ic-badge'), null);
+
+  // Panel tetap bisa dibuka tanpa badge (ikon toolbar / Alt+Shift+I).
+  hooks.togglePanel();
+  assert.equal(hooks.isPanelOpen(), true);
+  hooks.closePanel();
+  assert.equal(hooks.isPanelOpen(), false);
+
+  api.deactivate();
+  assert.equal(document.querySelector('.ic-badge'), null);
+});
+
 /* ------------------------------------------------ berhenti total (stop) */
 
 test('Hentikan periksa: tidak ada frame, timer, atau balasan clipboard yang tersisa', async () => {
@@ -613,7 +635,6 @@ test('Hentikan periksa: tidak ada frame, timer, atau balasan clipboard yang ters
   const box = document.querySelector('.ic-box');
   const tip = document.querySelector('.ic-tip');
   const toast = document.querySelector('.ic-toast');
-  const badge = document.querySelector('.ic-badge');
   const page = document.createElement('div');
   page.rect = { left: 10, top: 20, width: 100, height: 50 };
   document.body.appendChild(page);
@@ -635,7 +656,6 @@ test('Hentikan periksa: tidak ada frame, timer, atau balasan clipboard yang ters
   assert.ok(!box.classList.contains('is-visible'));
   assert.ok(!tip.classList.contains('is-visible'));
   assert.ok(!toast.classList.contains('is-visible'));
-  assert.ok(!badge.classList.contains('is-visible'));
   assert.ok(!document.documentElement.classList.contains('ic-on'));
 
   // Balasan clipboard yang datang belakangan tidak memunculkan toast.
