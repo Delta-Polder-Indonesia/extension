@@ -134,8 +134,10 @@ test('selector dan XPath mempertahankan huruf besar-kecil tag SVG', () => {
   assert.equal(hooks.localTag(gradient), 'linearGradient');
   assert.equal(hooks.shortXPath(gradient), '/html/body/svg/defs/linearGradient');
   // Selector huruf kecil tidak akan cocok dengan elemen SVG di dokumen HTML,
-  // jadi hasil yang benar harus mempertahankan 'linearGradient'.
-  assert.equal(hooks.buildSelector(gradient), 'body > svg > defs > linearGradient');
+  // jadi hasil yang benar harus mempertahankan 'linearGradient'. Rantai
+  // berhenti pada leluhur pertama yang membuat selector unik.
+  assert.equal(hooks.buildSelector(gradient), 'defs > linearGradient');
+  assertResolves(document, hooks.buildSelector(gradient), gradient);
 
   const html = document.createElement('div');
   assert.equal(hooks.localTag(html), 'div');
@@ -190,6 +192,238 @@ test('content.css tidak lagi memakai selector [data-ui]', () => {
   assert.ok(!/\[data-ui\]/.test(css));
   assert.ok(/html\.ic-on \[data-ic-ui\]/.test(css));
   assert.ok(/html\.ic-color-picking \[data-ic-color-host\]/.test(css));
+});
+
+/* ------------------------------------------------- selector unik & fallback */
+
+/** Selector yang dihasilkan harus menunjuk tepat satu elemen: target itu sendiri. */
+function assertResolves(document, selector, el) {
+  assert.equal(typeof selector, 'string');
+  const list = document.querySelectorAll(selector);
+  assert.equal(list.length, 1, 'selector harus cocok tepat satu elemen: ' + selector);
+  assert.equal(list[0], el, 'selector harus menunjuk target: ' + selector);
+}
+
+/** Bangun pohon uji: map nama -> elemen. */
+function buildTree(document, spec) {
+  const nodes = {};
+  const make = (name, tag, parent) => {
+    const el = document.createElement(tag);
+    nodes[name] = el;
+    parent.appendChild(el);
+    return el;
+  };
+  for (const [name, tag, parentName] of spec) make(name, tag, parentName ? nodes[parentName] : document.body);
+  return nodes;
+}
+
+test('selector mengutamakan ID dan atribut pengenal yang stabil', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [
+    ['outer', 'div', null], ['inner', 'section', 'outer'], ['btn', 'button', 'inner'],
+    ['mail', 'input', null], ['hero', 'div', null], ['link', 'a', null]
+  ]);
+  n.outer.id = 'app';
+  n.inner.id = 'inner';
+  n.btn.id = 'save';
+  n.btn.setAttribute('data-testid', 'save-button');
+  n.mail.setAttribute('name', 'email');
+  n.hero.className = 'hero-banner';
+  n.link.setAttribute('href', '/about');
+
+  // ID sudah unik: tidak perlu leluhur atau atribut lain.
+  assert.equal(hooks.buildSelector(n.btn), '#save');
+  // Atribut stabil lebih dulu daripada class umum dan struktur.
+  assert.equal(hooks.buildSelector(n.mail), '[name="email"]');
+  // Class yang hanya dipakai satu elemen di dokumen boleh berdiri sendiri.
+  assert.equal(hooks.buildSelector(n.hero), '.hero-banner');
+  assert.equal(hooks.buildSelector(n.link), '[href="/about"]');
+  for (const name of Object.keys(n)) assertResolves(document, hooks.buildSelector(n[name]), n[name]);
+});
+
+test('selector tanpa ID memakai rantai berpenanda dan berhenti saat unik', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [
+    ['main', 'main', null], ['card', 'div', 'main'], ['title', 'h3', 'card'], ['text', 'p', 'card'],
+    ['other', 'span', 'main']
+  ]);
+  n.card.className = 'card';
+  n.title.className = 'card-title';
+  // Class card-title dipakai dua elemen, jadi bukan identitas tunggal.
+  n.other.className = 'card-title';
+  assert.equal(hooks.buildSelector(n.title), 'div.card > h3.card-title');
+  assert.equal(hooks.buildSelector(n.text), 'div.card > p');
+  assertResolves(document, hooks.buildSelector(n.title), n.title);
+  assertResolves(document, hooks.buildSelector(n.text), n.text);
+});
+
+test('banyak elemen dengan class sama tetap menghasilkan selector unik', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [['list', 'ul', null], ['a', 'li', 'list'], ['b', 'li', 'list'], ['c', 'li', 'list']]);
+  for (const key of ['a', 'b', 'c']) n[key].className = 'item';
+
+  const selectors = ['a', 'b', 'c'].map((key) => hooks.buildSelector(n[key]));
+  assert.deepEqual(selectors, ['ul > li.item:nth-of-type(1)', 'ul > li.item:nth-of-type(2)', 'ul > li.item:nth-of-type(3)']);
+  ['a', 'b', 'c'].forEach((key, i) => assertResolves(document, selectors[i], n[key]));
+});
+
+test('struktur DOM identik dibedakan lewat posisi, bukan class', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [
+    ['wrap', 'div', null],
+    ['card1', 'div', 'wrap'], ['t1', 'h3', 'card1'], ['p1', 'p', 'card1'],
+    ['card2', 'div', 'wrap'], ['t2', 'h3', 'card2'], ['p2', 'p', 'card2']
+  ]);
+  for (const key of ['card1', 'card2']) n[key].className = 'card';
+  for (const key of ['t1', 't2']) n[key].className = 'card-title';
+  for (const key of ['p1', 'p2']) n[key].className = 'card-text';
+
+  // Class card-title dipakai dua elemen, jadi tidak boleh menjadi satu-satunya
+  // identitas; posisi saudara yang membedakannya.
+  assert.equal(hooks.buildSelector(n.t1), 'div.card:nth-of-type(1) > h3.card-title');
+  assert.equal(hooks.buildSelector(n.t2), 'div.card:nth-of-type(2) > h3.card-title');
+  for (const key of Object.keys(n)) assertResolves(document, hooks.buildSelector(n[key]), n[key]);
+});
+
+test('ID ganda tidak dipakai mentah: selector memakai tag atau struktur', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [['box', 'div', null], ['chip', 'span', null]]);
+  n.box.id = 'dup';
+  n.chip.id = 'dup';
+
+  // '#dup' cocok dua elemen, jadi ditolak; 'div#dup' hanya cocok satu.
+  assert.equal(hooks.buildSelector(n.box), 'div#dup');
+  assert.equal(hooks.buildSelector(n.chip), 'span#dup');
+  assertResolves(document, hooks.buildSelector(n.box), n.box);
+  assertResolves(document, hooks.buildSelector(n.chip), n.chip);
+
+  // Leluhur ber-id ganda juga tidak boleh membuat selector ambigu.
+  const m = buildTree(document, [['g1', 'div', null], ['g2', 'div', null], ['c1', 'b', 'g1'], ['c2', 'b', 'g2']]);
+  m.g1.id = 'g';
+  m.g2.id = 'g';
+  for (const key of ['c1', 'c2']) assertResolves(document, hooks.buildSelector(m[key]), m[key]);
+  assert.notEqual(hooks.buildSelector(m.c1), hooks.buildSelector(m.c2));
+});
+
+test('karakter khusus pada ID, class, dan atribut di-escape dengan benar', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [
+    ['colon', 'div', null], ['digit', 'div', null], ['tailwind', 'div', null],
+    ['quoted', 'button', null], ['plain', 'span', null]
+  ]);
+  n.colon.id = 'a:b.c';
+  n.digit.id = '123';
+  n.tailwind.className = 'w-[138px]';
+  n.quoted.setAttribute('data-testid', 'a"b\\c');
+  n.plain.className = 'md:flex';
+
+  assert.equal(hooks.buildSelector(n.colon), '#a\\:b\\.c');
+  assert.equal(hooks.buildSelector(n.digit), '#\\31 23');
+  assert.equal(hooks.buildSelector(n.tailwind), '.w-\\[138px\\]');
+  assert.equal(hooks.buildSelector(n.quoted), '[data-testid="a\\"b\\\\c"]');
+  // Class khusus yang tidak unik tidak dipakai; rantai memakai class yang
+  // di-escape dan tetap diverifikasi.
+  const selector = hooks.buildSelector(n.plain);
+  assert.ok(selector.indexOf('md\\:flex') >= 0, selector);
+  for (const key of Object.keys(n)) assertResolves(document, hooks.buildSelector(n[key]), n[key]);
+});
+
+test('fallback escId tanpa CSS.escape menghasilkan selector yang sama', () => {
+  const withCss = loadContent();
+  const withoutCss = loadContent({ noCssEscape: true });
+  const setup = (document) => {
+    const n = buildTree(document, [['a', 'div', null], ['b', 'div', null], ['c', 'input', null]]);
+    n.a.id = 'a:b.c';
+    n.b.id = '123';
+    n.c.setAttribute('name', 'x"y');
+    return n;
+  };
+  const first = setup(withCss.document);
+  const second = setup(withoutCss.document);
+  for (const key of ['a', 'b', 'c']) {
+    const selector = withoutCss.hooks.buildSelector(second[key]);
+    assert.equal(selector, withCss.hooks.buildSelector(first[key]));
+    assertResolves(withoutCss.document, selector, second[key]);
+  }
+});
+
+test('selector dibangun ulang mengikuti perubahan DOM', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [['list', 'ul', null], ['first', 'li', 'list']]);
+  n.first.className = 'item';
+  // Saat class item masih unik di dokumen, selector terpendek adalah class itu.
+  const before = hooks.buildSelector(n.first);
+  assert.equal(before, '.item');
+
+  // DOM berubah: elemen kembar disisipkan sehingga selector lama tidak unik.
+  const clone = document.createElement('li');
+  clone.className = 'item';
+  n.list.appendChild(clone);
+  assert.equal(document.querySelectorAll(before).length, 2);
+
+  // Selector baru tetap menunjuk elemen target, bukan saudara barunya.
+  const after = hooks.buildSelector(n.first);
+  assert.equal(after, 'ul > li.item:nth-of-type(1)');
+  assertResolves(document, after, n.first);
+  assertResolves(document, hooks.buildSelector(clone), clone);
+});
+
+test('elemen yang tidak terpasang tidak mendapat selector tebakan', () => {
+  const { hooks, document } = loadContent();
+  const detached = document.createElement('div');
+  detached.id = 'lepas';
+  detached.className = 'card';
+  const parent = document.createElement('section');
+  parent.appendChild(detached);
+
+  assert.equal(hooks.buildSelector(detached), null);
+  assert.equal(hooks.selectorFailure(detached), 'elemen tidak terpasang di dokumen');
+  const identity = hooks.identityBlock(detached);
+  assert.ok(identity.includes('(gagal: elemen tidak terpasang di dokumen)'), identity);
+  // Baris Selector tidak boleh memuat selector tebakan (label Tag boleh).
+  const selectorLine = identity.split('\n').find((line) => line.indexOf('Selector') >= 0);
+  assert.ok(!selectorLine.includes('#lepas'), selectorLine);
+
+  // Blok CSS tidak boleh memakai selector yang tidak terbukti.
+  const css = hooks.cssRule(detached);
+  assert.ok(css.startsWith('/* elemen tidak terpasang di dokumen */\n'), css);
+  assert.ok(!css.includes('{'), css);
+  assert.ok(css.includes('display: block;'), css);
+});
+
+test('setiap elemen terpasang menghasilkan selector yang menunjuk tepat dirinya', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [
+    ['root', 'div', null], ['nav', 'nav', 'root'], ['ul', 'ul', 'nav'], ['li1', 'li', 'ul'], ['li2', 'li', 'ul'],
+    ['a1', 'a', 'li1'], ['a2', 'a', 'li2'], ['table', 'table', 'root'], ['tbody', 'tbody', 'table'],
+    ['tr1', 'tr', 'tbody'], ['tr2', 'tr', 'tbody'], ['td1', 'td', 'tr1'], ['td2', 'td', 'tr2'],
+    ['form', 'form', null], ['pw', 'input', 'form'], ['mail', 'input', 'form'], ['area', 'textarea', 'form']
+  ]);
+  n.root.id = 'app';
+  n.ul.className = 'menu flex';
+  n.li1.className = 'item';
+  n.li2.className = 'item active';
+  n.a1.setAttribute('href', '/satu');
+  n.a2.setAttribute('href', '/dua');
+  n.td1.className = 'w-[138px]';
+  n.td2.className = 'w-[138px]';
+  n.pw.setAttribute('type', 'password');
+  n.mail.setAttribute('name', 'email');
+  n.area.className = 'md:flex';
+
+  const all = document.querySelectorAll('*');
+  const seen = new Set();
+  let checked = 0;
+  for (const el of all) {
+    if (el.closest && el.closest('[data-ic-ui],[data-ic-color-host]')) continue; // UI ekstensi
+    const selector = hooks.buildSelector(el);
+    assert.ok(selector, 'selector harus ada untuk <' + el.localName + '>');
+    assertResolves(document, selector, el);
+    assert.ok(!seen.has(selector), 'selector harus berbeda antar elemen: ' + selector);
+    seen.add(selector);
+    checked++;
+  }
+  assert.ok(checked >= 16, 'halaman uji harus memuat seluruh elemen');
 });
 
 /* ------------------------------------------------------------- clipboard */

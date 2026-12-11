@@ -47,6 +47,14 @@
     'placeholder', 'value', 'for', 'target', 'rel', 'aria-label', 'data-testid'
   ];
 
+  // Atribut yang nilainya stabil dan sering menjadi pengenal unik elemen;
+  // dipakai sebagai kandidat selector sebelum jatuh ke struktur DOM.
+  var SELECTOR_ATTRS = ['data-testid', 'data-test', 'data-qa', 'data-cy', 'name', 'href', 'src'];
+  // Nilai atribut yang lebih panjang dari ini membuat selector terlalu panjang.
+  var MAX_SELECTOR_ATTR_VALUE = 120;
+  // Batas kedalaman rantai selector; di luar itu selector dinyatakan gagal.
+  var MAX_SELECTOR_DEPTH = 64;
+
   var active = false;
   var mode = DEFAULT_MODE;
   var hovered = null;
@@ -287,9 +295,59 @@
     return !!(node && node.closest && node.closest(UI_SELECTOR));
   }
 
+  // Escape identifier CSS (ID dan class) sesuai algoritma CSSOM. Browser
+  // menyediakan CSS.escape; fallback di bawah hanya dipakai bila tidak ada.
+  function cssEscapeFallback(value) {
+    var string = String(value);
+    var length = string.length;
+    var result = '';
+    var firstCodeUnit = string.charCodeAt(0);
+    for (var i = 0; i < length; i++) {
+      var codeUnit = string.charCodeAt(i);
+      if (codeUnit === 0x0000) {
+        result += '\uFFFD';
+        continue;
+      }
+      if (
+        (codeUnit >= 0x0001 && codeUnit <= 0x001f) ||
+        codeUnit === 0x007f ||
+        (i === 0 && codeUnit >= 0x0030 && codeUnit <= 0x0039) ||
+        (i === 1 && codeUnit >= 0x0030 && codeUnit <= 0x0039 && firstCodeUnit === 0x002d)
+      ) {
+        result += '\\' + codeUnit.toString(16) + ' ';
+        continue;
+      }
+      if (
+        codeUnit >= 0x0080 ||
+        codeUnit === 0x002d ||
+        codeUnit === 0x005f ||
+        (codeUnit >= 0x0030 && codeUnit <= 0x0039) ||
+        (codeUnit >= 0x0041 && codeUnit <= 0x005a) ||
+        (codeUnit >= 0x0061 && codeUnit <= 0x007a)
+      ) {
+        result += string.charAt(i);
+        continue;
+      }
+      result += '\\' + string.charAt(i);
+    }
+    return result;
+  }
+
   function escId(value) {
     if (typeof CSS !== 'undefined' && CSS.escape) return CSS.escape(value);
-    return String(value).replace(/[^\w-]/g, '\\$&');
+    return cssEscapeFallback(value);
+  }
+
+  // Escape nilai string CSS untuk selector atribut: kutip, backslash, dan
+  // karakter kontrol.
+  function cssString(value) {
+    var text = String(value).replace(/[\\"]/g, '\\$&');
+    var out = '';
+    for (var i = 0; i < text.length; i++) {
+      var code = text.charCodeAt(i);
+      out += code < 0x20 || code === 0x7f ? '\\' + code.toString(16) + ' ' : text.charAt(i);
+    }
+    return '"' + out + '"';
   }
 
   // Nama tag untuk selector CSS, XPath, dan label. localName mempertahankan
@@ -343,6 +401,8 @@
 
   /* ========================================================= CSS selector */
 
+  // Setiap kandidat selector diuji dengan document.querySelectorAll(): hanya
+  // diterima bila cocok tepat satu elemen dan elemen itu adalah targetnya.
   function isUnique(path, el) {
     try {
       var list = document.querySelectorAll(path);
@@ -352,58 +412,145 @@
     }
   }
 
+  function firstUnique(candidates, el) {
+    for (var i = 0; i < candidates.length; i++) {
+      if (isUnique(candidates[i], el)) return candidates[i];
+    }
+    return null;
+  }
+
+  // Class untuk segmen selector: class berlabel aman didahulukan agar hasil
+  // tetap mudah dibaca; class dengan karakter khusus tetap ikut (di-escape).
+  function selectorClasses(el, max) {
+    if (!el || !el.classList) return [];
+    var safe = [];
+    var special = [];
+    for (var i = 0; i < el.classList.length; i++) {
+      var c = el.classList[i];
+      if (!c) continue;
+      if (/^[A-Za-z0-9_-]+$/.test(c)) safe.push(c);
+      else special.push(c);
+    }
+    return safe.concat(special).slice(0, max || 3);
+  }
+
+  // Segmen satu elemen untuk rantai: tag + class (maks 3) + :nth-of-type
+  // bila ada saudara dengan tag yang sama.
   function segmentFor(el) {
     var seg = localTag(el);
     if (el.id) return '#' + escId(el.id);
-    var classes = cssClassList(el, 3);
+    var classes = selectorClasses(el, 3);
     if (classes.length) seg += '.' + classes.map(escId).join('.');
     var sibs = sameTagSiblings(el);
     if (sibs.length > 1) seg += ':nth-of-type(' + (sibs.indexOf(el) + 1) + ')';
     return seg;
   }
 
-  function fullChain(el) {
+  // Class yang hanya dipakai satu elemen di dokumen adalah identitas yang
+  // kuat, jadi boleh menjadi selector tunggal.
+  function classIsUnique(cls, el) {
+    try {
+      if (typeof document.getElementsByClassName === 'function') {
+        var list = document.getElementsByClassName(cls);
+        return list.length === 1 && list[0] === el;
+      }
+    } catch (err) {
+      // Jatuh ke querySelectorAll di bawah.
+    }
+    return isUnique('.' + escId(cls), el);
+  }
+
+  // Jalur struktural terakhir: setiap tingkat memakai :nth-child sehingga
+  // selalu menunjuk tepat satu elemen selama elemen terpasang di dokumen.
+  function structuralPath(el) {
     var parts = [];
     var node = el;
     var depth = 0;
-    while (node && depth < 14) {
-      if (node.id) {
-        parts.unshift('#' + escId(node.id));
+    while (node && node.nodeType === 1) {
+      if (depth >= MAX_SELECTOR_DEPTH) return null;
+      var parent = node.parentElement;
+      if (!parent) {
+        parts.unshift(localTag(node));
         break;
       }
-      var seg = localTag(node);
-      var classes = cssClassList(node, 3);
-      if (classes.length) seg += '.' + classes.map(escId).join('.');
-      var sibs = sameTagSiblings(node);
-      if (sibs.length > 1) seg += ':nth-of-type(' + (sibs.indexOf(node) + 1) + ')';
-      parts.unshift(seg);
-      node = node.parentElement;
+      parts.unshift(localTag(node) + ':nth-child(' + (Array.prototype.indexOf.call(parent.children, node) + 1) + ')');
+      node = parent;
       depth++;
-      if (node && node.tagName === 'HTML') break;
     }
-    if (!parts.length) parts.push('html');
-    return parts.join(' > ');
+    return parts.length ? parts.join(' > ') : null;
   }
 
+  // Nilai atribut untuk kandidat selector; null bila tidak boleh dipakai.
+  function selectorAttrValue(el, name) {
+    return el.getAttribute(name);
+  }
+
+  /**
+   * Selector CSS unik untuk elemen, atau null bila tidak ada selector yang
+   * terbukti menunjuk tepat elemen itu. Kandidat diuji berurutan dari yang
+   * paling stabil dan paling pendek:
+   *   1. ID, 2. atribut pengenal stabil, 3. class yang unik di dokumen,
+   *   4. rantai berpenanda (satu leluhur per langkah, berhenti pada ber-id),
+   *   5. jalur struktural absolut (:nth-child di setiap tingkat).
+   * Class umum tidak pernah menjadi satu-satunya identitas: selain class
+   * unik di dokumen, selector selalu diperkuat tag, posisi, atau leluhur.
+   */
   function buildSelector(el) {
-    var simple = segmentFor(el);
+    if (!el || el.nodeType !== 1) return null;
+    var tag = localTag(el);
+    var direct = [];
+    var i;
+
+    if (el.id) {
+      direct.push('#' + escId(el.id));
+      if (tag) direct.push(tag + '#' + escId(el.id));
+    }
+
+    for (i = 0; i < SELECTOR_ATTRS.length; i++) {
+      var attr = SELECTOR_ATTRS[i];
+      if (!el.hasAttribute(attr)) continue;
+      var value = selectorAttrValue(el, attr);
+      if (value === null || value === '' || value.length > MAX_SELECTOR_ATTR_VALUE) continue;
+      direct.push('[' + attr + '=' + cssString(value) + ']');
+      if (tag) direct.push(tag + '[' + attr + '=' + cssString(value) + ']');
+    }
+
+    var found = firstUnique(direct, el);
+    if (found) return found;
+
+    var classes = el.classList;
+    for (i = 0; classes && i < classes.length; i++) {
+      if (classes[i] && classIsUnique(classes[i], el)) {
+        var cls = '.' + escId(classes[i]);
+        return isUnique(cls, el) ? cls : null;
+      }
+    }
+
+    var chain = [];
+    var tail = segmentFor(el);
     var node = el.parentElement;
     var depth = 0;
-    while (node && depth < 12 && node.tagName !== 'HTML') {
-      simple = segmentFor(node) + ' > ' + simple;
+    while (node && node !== document.documentElement && depth < MAX_SELECTOR_DEPTH) {
+      tail = segmentFor(node) + ' > ' + tail;
+      chain.push(tail);
       if (node.id) break;
       node = node.parentElement;
       depth++;
     }
-    if (isUnique(simple, el)) return simple;
+    found = firstUnique(chain, el);
+    if (found) return found;
 
-    var chained = fullChain(el);
-    if (isUnique(chained, el)) return chained;
+    var structural = structuralPath(el);
+    return structural && isUnique(structural, el) ? structural : null;
+  }
 
-    var bodyFirst = 'body > ' + chained.replace(/^body\s*>\s*/, '');
-    if (isUnique(bodyFirst, el)) return bodyFirst;
-
-    return simple;
+  // Alasan buildSelector() gagal, untuk ditampilkan di laporan.
+  function selectorFailure(el) {
+    if (!el || el.nodeType !== 1) return 'elemen tidak valid';
+    if (el.isConnected === false) return 'elemen tidak terpasang di dokumen';
+    var root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+    if (root && root.nodeType === 11) return 'elemen berada di dalam shadow root';
+    return 'tidak ada selector yang terbukti unik';
   }
 
   /* ================================================================ XPath */
@@ -784,7 +931,11 @@
     push('grid-template-rows', s.gridTemplateRows);
 
     if (!wrapSelector) return rows.join('\n');
-    return buildSelector(el) + ' {\n' + rows.join('\n') + '\n}';
+    var selector = buildSelector(el);
+    // Tanpa selector yang terbukti unik, blok CSS tidak boleh memakai selector
+    // tebakan: deklarasi tetap disalin di bawah komentar.
+    if (!selector) return '/* ' + selectorFailure(el) + ' */\n' + rows.join('\n');
+    return selector + ' {\n' + rows.join('\n') + '\n}';
   }
 
   /* ==================================================== konversi Tailwind */
@@ -1262,7 +1413,8 @@
     var rect = el.getBoundingClientRect();
     var lines = [];
     lines.push('  ' + pad('Tag') + ' : <' + tagLabel(el) + '>');
-    lines.push('  ' + pad('Selector') + ' : ' + buildSelector(el));
+    var selector = buildSelector(el);
+    lines.push('  ' + pad('Selector') + ' : ' + (selector || '(gagal: ' + selectorFailure(el) + ')'));
     lines.push('  ' + pad('XPath') + ' : ' + shortXPath(el));
     lines.push('  ' + pad('Atribut') + ' :');
     lines.push(attributeBlock(el));
@@ -2178,6 +2330,7 @@
       trackCount: trackCount,
       shortXPath: shortXPath,
       buildSelector: buildSelector,
+      selectorFailure: selectorFailure,
       localTag: localTag,
       isUiNode: isUiNode,
       colorClass: colorClass,

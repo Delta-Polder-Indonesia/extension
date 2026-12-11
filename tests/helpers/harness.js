@@ -19,42 +19,137 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 
 /* ------------------------------------------------------------- selector */
 
-// Selector majemuk yang didukung: tag, #id, .class, :nth-of-type(n), [attr],
-// [attr="nilai"]. Rantai hanya memakai combinator anak ('>').
+// Identifier CSS: huruf/angka/-/_/non-ASCII, atau escape (\: atau \31 ).
+function readIdent(s, i) {
+  let out = '';
+  const start = i;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '\\') {
+      const hex = /^[0-9a-fA-F]{1,6}[ \t\n\r\f]?/.exec(s.slice(i + 1));
+      if (hex) {
+        const cp = parseInt(hex[0].replace(/\s+$/, ''), 16);
+        out += cp === 0 || cp > 0x10ffff ? '\uFFFD' : String.fromCodePoint(cp);
+        i += 1 + hex[0].length;
+      } else if (i + 1 < s.length) {
+        out += s[i + 1];
+        i += 2;
+      } else {
+        return null;
+      }
+    } else if (/[\w\u0080-\uFFFF-]/.test(ch)) {
+      out += ch;
+      i++;
+    } else {
+      break;
+    }
+  }
+  return i > start ? { value: out, end: i } : null;
+}
+
+// Nilai string CSS di dalam tanda kutip (selector atribut), dengan escape.
+function readString(s, i) {
+  const quote = s[i];
+  let out = '';
+  let k = i + 1;
+  while (k < s.length) {
+    const c = s[k];
+    if (c === '\\') {
+      const hex = /^[0-9a-fA-F]{1,6}[ \t\n\r\f]?/.exec(s.slice(k + 1));
+      if (hex) {
+        const cp = parseInt(hex[0].replace(/\s+$/, ''), 16);
+        out += cp === 0 || cp > 0x10ffff ? '\uFFFD' : String.fromCodePoint(cp);
+        k += 1 + hex[0].length;
+      } else if (k + 1 < s.length) {
+        out += s[k + 1];
+        k += 2;
+      } else {
+        return null;
+      }
+    } else if (c === quote) {
+      return { value: out, end: k + 1 };
+    } else {
+      out += c;
+      k++;
+    }
+  }
+  return null;
+}
+
+// Selector majemuk yang didukung: tag, #id, .class, :nth-of-type(n),
+// :nth-child(n), [attr], [attr="nilai"] dan operator [~|^$*]=. Identifier dan
+// nilai mendukung escape CSS (\: , \31 , \").
 function parseCompound(text) {
   const s = String(text).trim();
   if (!s) return null;
-  const out = { tag: null, id: null, classes: [], nth: null, attrs: [] };
+  const out = { tag: null, id: null, classes: [], nth: null, nthChild: null, attrs: [] };
   let i = 0;
-  const tm = /^(?:[A-Za-z][\w-]*|\*)/.exec(s);
-  if (tm) {
-    out.tag = tm[0];
-    i = tm[0].length;
+  if (s[0] === '*') {
+    out.tag = '*';
+    i = 1;
+  } else if (/[A-Za-z_\\-]/.test(s[0] || '')) {
+    const t = readIdent(s, 0);
+    if (!t || /^[0-9]/.test(t.value)) return null;
+    out.tag = t.value;
+    i = t.end;
   }
   while (i < s.length) {
     const ch = s[i];
     if (ch === '#' || ch === '.') {
-      const m = /^[\w-]+/.exec(s.slice(i + 1));
+      const m = readIdent(s, i + 1);
       if (!m) return null;
-      if (ch === '#') out.id = m[0];
-      else out.classes.push(m[0]);
-      i += 1 + m[0].length;
+      if (ch === '#') out.id = m.value;
+      else out.classes.push(m.value);
+      i = m.end;
     } else if (ch === ':') {
-      const m = /^:nth-of-type\((\d+)\)/.exec(s.slice(i));
+      const m = /^:(nth-of-type|nth-child)\((\d+)\)/.exec(s.slice(i));
       if (!m) return null;
-      out.nth = Number(m[1]);
+      if (m[1] === 'nth-of-type') out.nth = Number(m[2]);
+      else out.nthChild = Number(m[2]);
       i += m[0].length;
     } else if (ch === '[') {
-      const m = /^\[\s*([\w-]+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]+))\s*)?\]/.exec(s.slice(i));
-      if (!m) return null;
-      const value = m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : m[5];
-      out.attrs.push({ name: m[1], op: m[2] || null, value: value === undefined ? null : value });
-      i += m[0].length;
+      const name = readIdent(s, i + 1);
+      if (!name) return null;
+      let j = name.end;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (s[j] === ']') {
+        out.attrs.push({ name: name.value, op: null, value: null });
+        i = j + 1;
+        continue;
+      }
+      const op = /^[~|^$*]?=/.exec(s.slice(j));
+      if (!op) return null;
+      j += op[0].length;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      const value = s[j] === '"' || s[j] === "'" ? readString(s, j) : readIdent(s, j);
+      if (!value) return null;
+      j = value.end;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (s[j] !== ']') return null;
+      out.attrs.push({ name: name.value, op: op[0], value: value.value });
+      i = j + 1;
     } else {
       return null;
     }
   }
   return out;
+}
+
+function matchAttr(el, a) {
+  // Nama atribut HTML tidak peka huruf; SVG/MathML peka huruf.
+  const name = el.namespaceURI === HTML_NS ? a.name.toLowerCase() : a.name;
+  if (!el.hasAttribute(name)) return false;
+  if (a.op === null) return true;
+  const actual = el.getAttribute(name);
+  switch (a.op) {
+    case '=': return actual === a.value;
+    case '~=': return actual.split(/\s+/).includes(a.value);
+    case '|=': return actual === a.value || actual.indexOf(a.value + '-') === 0;
+    case '^=': return a.value !== '' && actual.indexOf(a.value) === 0;
+    case '$=': return a.value !== '' && actual.slice(-a.value.length) === a.value;
+    case '*=': return a.value !== '' && actual.indexOf(a.value) >= 0;
+    default: return false;
+  }
 }
 
 function matchCompound(el, c) {
@@ -72,14 +167,19 @@ function matchCompound(el, c) {
   for (const cls of c.classes) {
     if (!el.classList.contains(cls)) return false;
   }
-  if (c.nth !== null) {
+  if (c.nth !== null || c.nthChild !== null) {
     const parent = el.parentElement;
-    const sibs = parent ? parent.children.filter((x) => x.tagName === el.tagName) : [el];
-    if (sibs.indexOf(el) + 1 !== c.nth) return false;
+    if (c.nth !== null) {
+      const sibs = parent ? parent.children.filter((x) => x.tagName === el.tagName) : [el];
+      if (sibs.indexOf(el) + 1 !== c.nth) return false;
+    }
+    if (c.nthChild !== null) {
+      const sibs = parent ? parent.children : [el];
+      if (sibs.indexOf(el) + 1 !== c.nthChild) return false;
+    }
   }
   for (const a of c.attrs) {
-    if (!el.hasAttribute(a.name)) return false;
-    if (a.op === '=' && el.getAttribute(a.name) !== a.value) return false;
+    if (!matchAttr(el, a)) return false;
   }
   return true;
 }
@@ -93,10 +193,45 @@ function matchChain(el, chain) {
   return true;
 }
 
+// Pisah string pada pemisah tingkat atas (tidak di dalam [...] atau string).
+function splitTopLevel(s, sep) {
+  const parts = [];
+  let depth = 0;
+  let quote = null;
+  let cur = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\') {
+      cur += ch + (s[i + 1] || '');
+      i++;
+      continue;
+    }
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '[') depth++;
+    if (ch === ']') depth = Math.max(0, depth - 1);
+    if (depth === 0 && ch === sep) {
+      parts.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  parts.push(cur);
+  return parts;
+}
+
 function parseSelector(selector) {
-  return String(selector)
-    .split(',')
-    .map((part) => part.split('>').map(parseCompound))
+  return splitTopLevel(String(selector), ',')
+    .map((part) => splitTopLevel(part, '>').map(parseCompound))
     .filter((chain) => chain.length > 0 && chain.every(Boolean));
 }
 
@@ -548,6 +683,10 @@ class StubDocument {
     return queryAll(this.documentElement, selector);
   }
 
+  getElementsByClassName(name) {
+    return descendants(this.documentElement).filter((el) => el.classList.contains(name));
+  }
+
   execCommand(command) {
     this.execCommandCalls.push(command);
     return this.execCommandResult;
@@ -652,6 +791,43 @@ function importRule(styleSheet) {
 
 /* --------------------------------------------------------------- window */
 
+// CSS.escape sesuai algoritma CSSOM (https://drafts.csswg.org/cssom/#serialize-an-identifier).
+function cssEscape(value) {
+  const string = String(value);
+  const length = string.length;
+  let result = '';
+  const firstCodeUnit = string.charCodeAt(0);
+  for (let i = 0; i < length; i++) {
+    const codeUnit = string.charCodeAt(i);
+    if (codeUnit === 0x0000) {
+      result += '\uFFFD';
+      continue;
+    }
+    if (
+      (codeUnit >= 0x0001 && codeUnit <= 0x001f) ||
+      codeUnit === 0x007f ||
+      (i === 0 && codeUnit >= 0x0030 && codeUnit <= 0x0039) ||
+      (i === 1 && codeUnit >= 0x0030 && codeUnit <= 0x0039 && firstCodeUnit === 0x002d)
+    ) {
+      result += '\\' + codeUnit.toString(16) + ' ';
+      continue;
+    }
+    if (
+      codeUnit >= 0x0080 ||
+      codeUnit === 0x002d ||
+      codeUnit === 0x005f ||
+      (codeUnit >= 0x0030 && codeUnit <= 0x0039) ||
+      (codeUnit >= 0x0041 && codeUnit <= 0x005a) ||
+      (codeUnit >= 0x0061 && codeUnit <= 0x007a)
+    ) {
+      result += string.charAt(i);
+      continue;
+    }
+    result += '\\' + string.charAt(i);
+  }
+  return result;
+}
+
 function makeFakeImageClass(resources) {
   return class FakeImage {
     constructor() {
@@ -721,7 +897,8 @@ function createWindow(doc, options) {
     scrollY: 0,
     devicePixelRatio: 1,
     isSecureContext: true,
-    CSS: { escape: (value) => String(value).replace(/[^\w-]/g, '\\$&') },
+    // Opsi noCssEscape menguji jalur fallback escId() di content.js.
+    CSS: opts.noCssEscape ? undefined : { escape: cssEscape },
     getComputedStyle(el) {
       if (!el || el.nodeType !== 1) return Object.assign({}, BASE_STYLE);
       return Object.assign({}, BASE_STYLE, el.computed || {});
