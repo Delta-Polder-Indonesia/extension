@@ -537,6 +537,9 @@ test('ekspor palet menyensor URL halaman, URL stylesheet, selector, dan nilai to
 test('UI daftar token menampilkan label status, kondisi, dan sumber', () => {
   const panel = loadColorPanel({ matchMedia: () => ({ matches: true }) });
   const doc = new StubDocument();
+  // Stub selector tidak mengimplementasikan pseudo-class :root; tirukan
+  // perilaku browser agar tes cascade menguji implementasi, bukan keterbatasan stub.
+  doc.documentElement.matches = (selector) => selector === ':root' || selector === 'html';
   doc.styleSheets = [
     {
       href: 'https://situs.test/utama.css',
