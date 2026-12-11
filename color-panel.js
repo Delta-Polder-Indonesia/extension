@@ -1207,7 +1207,7 @@
   }
 
   function sanitizeSourceUrl(value) {
-    var previousPathSegment = '';
+    var redactNextPathSegment = false;
     return String(value || '')
       .replace(/([?&#])([^?&#=\s]+)=([^&#\s]*)/g, function (match, sep, name, raw) {
         var decodedName = name;
@@ -1221,8 +1221,8 @@
       .replace(/(^|\/)([^/?#\s]+)/g, function (match, slash, segment) {
         var decoded = segment;
         try { decoded = decodeURIComponent(segment); } catch (err) {}
-        var redact = sourceLooksSecret(decoded) || sourceNameIsSecret(previousPathSegment);
-        previousPathSegment = decoded;
+        var redact = sourceLooksSecret(decoded) || redactNextPathSegment;
+        redactNextPathSegment = !redact && sourceNameIsSecret(decoded);
         return redact ? slash + SOURCE_REDACTED : match;
       })
       .replace(/(\/\/[^/?#\s]*:)([^@/?#\s]+)(@)/g, '$1' + SOURCE_REDACTED + '$3');
