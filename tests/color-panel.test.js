@@ -556,6 +556,10 @@ test('sanitasi URL menyensor token kredensial pada segmen path dan seluruh jalur
   const safeUrl = 'https://cdn.test/assets/(disensor)/theme.css?version=2';
 
   assert.equal(hooks.sanitizeSourceUrl(url), safeUrl);
+  assert.equal(
+    hooks.sanitizeSourceUrl('https://cdn.test/api/access_token/short-secret/theme.css'),
+    'https://cdn.test/api/access_token/(disensor)/theme.css'
+  );
 
   const token = {
     name: '--theme',
