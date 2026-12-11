@@ -1013,7 +1013,9 @@
           walkCssRules(rule.cssRules, ctx, depth + 1, next);
         }
       } catch (err) {
-        // Aturan yang tidak dapat dibaca: lewati.
+        // Aturan yang tidak dapat dibaca: lewati, tetapi jangan mengklaim
+        // sumber yang terlihat sebagai pemenang cascade secara pasti.
+        ctx.incomplete = true;
       }
     }
   }
@@ -1068,7 +1070,7 @@
       var tok = list[i];
       var selectorMatch = selectorMatches[i];
       if (selectorMatch === false) tok.effective = false;
-      else if (selectorMatch === null || tok.effectiveValue === null || conditionsUnevaluated(tok.conditions)) tok.effective = null;
+      else if (ctx.incomplete || ctx.truncated || selectorMatch === null || tok.effectiveValue === null || conditionsUnevaluated(tok.conditions)) tok.effective = null;
       else if (tok.effectiveValue === '') tok.effective = false;
       else if (tok.value !== tok.effectiveValue) tok.effective = false;
       else {
@@ -1095,7 +1097,9 @@
       view: (doc && doc.defaultView) || window,
       list: [],
       sheet: -1,
-      href: ''
+      href: '',
+      incomplete: false,
+      truncated: false
     };
     if (doc && doc.documentElement && doc.documentElement.style) {
       collectCustomPropsFromStyle(doc.documentElement.style, ':root (inline)', ctx, []);
@@ -1111,9 +1115,12 @@
       try {
         walkCssRules(sheets[i].cssRules, ctx, 0, []);
       } catch (err) {
-        // Stylesheet lintas asal tanpa CORS tidak dapat dibaca cssRules-nya.
+        // Sumber CSS yang tidak terbaca membuat pembuktian pemenang cascade
+        // tidak lengkap; deklarasi yang terlihat tetap menjadi kandidat.
+        ctx.incomplete = true;
       }
     }
+    if (ctx.list.length >= MAX_ROOT_TOKENS) ctx.truncated = true;
     return resolveRootTokens(ctx);
   }
 
@@ -1196,8 +1203,8 @@
       .replace(/\[\s*([^\s~|^$*!=\]]+)\s*=\s*(["'])(.*?)\2\s*\]/g, function (match, name, quote, value) {
         return sourceNameIsSecret(name) || sourceLooksSecret(value) ? match.replace(value, SOURCE_REDACTED) : match;
       })
-      .replace(/([#.])([A-Za-z0-9_-]{16,})/g, function (match, prefix, value) {
-        return sourceLooksSecret(value) ? prefix + SOURCE_REDACTED : match;
+      .replace(/([#.])([A-Za-z0-9_-]{1,})/g, function (match, prefix, value) {
+        return sourceNameIsSecret(value) || sourceLooksSecret(value) ? prefix + SOURCE_REDACTED : match;
       });
   }
 
@@ -1501,7 +1508,7 @@
         tool: 'Inspect Copy — Detektor Warna',
         exportedAt: new Date().toISOString(),
         url: sanitizeSourceUrl(scan.url),
-        title: scan.title,
+        title: sanitizeSourceText(scan.title),
         elementsScanned: scan.elementsScanned,
         truncated: !!scan.truncated,
         colors: scan.colors.map(function (c) {
