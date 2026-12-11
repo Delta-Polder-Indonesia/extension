@@ -808,77 +808,521 @@
       });
   }
 
-  function collectCustomPropsFromStyle(style, selector, map, order) {
-    if (!style || order.length >= MAX_ROOT_TOKENS) return;
-    for (var i = 0; i < style.length && order.length < MAX_ROOT_TOKENS; i++) {
+  function hasOwn(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  }
+
+  // Batas kedalaman penelusuran aturan grup.
+  var MAX_RULE_DEPTH = 6;
+
+  function ruleCtorName(rule) {
+    try {
+      return (rule.constructor && rule.constructor.name) || '';
+    } catch (err) {
+      return '';
+    }
+  }
+
+  /**
+   * Jenis sebuah aturan CSS. Nomor type tidak dapat diandalkan (Chromium
+   * mengembalikan 0 untuk aturan grup baru), jadi nama konstruktor didahulukan
+   * lalu ciri propertinya.
+   */
+  function ruleKind(rule) {
+    var type = rule.type;
+    var ctor = ruleCtorName(rule);
+    // Nama harus persis: CSSStartingStyleRule juga berakhiran 'StyleRule'.
+    if (type === 1 || ctor === 'CSSStyleRule') return 'style';
+    if (type === 3 || /ImportRule$/.test(ctor)) return 'import';
+    if (type === 4 || /MediaRule$/.test(ctor)) return 'media';
+    if (type === 12 || /SupportsRule$/.test(ctor)) return 'supports';
+    if (/ContainerRule$/.test(ctor)) return 'container';
+    if (/LayerBlockRule$/.test(ctor)) return 'layer';
+    if (/ScopeRule$/.test(ctor)) return 'scope';
+    if (/StartingStyleRule$/.test(ctor)) return 'starting-style';
+    if (rule.media) return 'media';
+    if (rule.containerQuery !== undefined || rule.containerName !== undefined) return 'container';
+    if (rule.start !== undefined || rule.end !== undefined) return 'scope';
+    return 'group';
+  }
+
+  function evalMedia(view, text) {
+    try {
+      if (!view || typeof view.matchMedia !== 'function') return null;
+      var mql = view.matchMedia(text);
+      return !!(mql && mql.matches);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function evalSupports(view, text) {
+    try {
+      var api = view && view.CSS;
+      if (!api || typeof api.supports !== 'function') return null;
+      return !!api.supports(text);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  /**
+   * Kondisi sebuah aturan grup. active: true (aktif), false (tidak aktif),
+   * null (tidak dapat dievaluasi).
+   */
+  function groupCondition(view, rule, kind) {
+    var text = '';
+    var active = null;
+    if (kind === 'media') {
+      var media = null;
+      if (typeof rule.conditionText === 'string') media = rule.conditionText;
+      else if (rule.media && typeof rule.media.mediaText === 'string') media = rule.media.mediaText;
+      if (media === null) return { kind: kind, text: '', active: null };
+      text = media.trim();
+      // @media tanpa kueri selalu berlaku.
+      active = text ? evalMedia(view, text) : true;
+    } else if (kind === 'supports') {
+      text = typeof rule.conditionText === 'string' ? rule.conditionText.trim() : '';
+      active = text ? evalSupports(view, text) : null;
+    } else if (kind === 'container') {
+      // Tidak ada API JavaScript untuk mengevaluasi kueri kontainer
+      // (matchMedia() hanya untuk kueri media), jadi deklarasi di dalamnya
+      // tetap dibaca sebagai kandidat.
+      text = String(rule.containerQuery || rule.conditionText || '').trim();
+      active = null;
+    } else if (kind === 'layer') {
+      // Lapisan kaskade tidak punya kondisi: isinya selalu aktif dan urutan
+      // lapisan ikut dihitung browser pada nilai efektif.
+      text = String(rule.name || '').trim();
+      active = true;
+    } else if (kind === 'scope') {
+      text = String(rule.start || '').trim();
+      active = null;
+    } else if (kind === 'starting-style') {
+      active = null;
+    } else {
+      // Aturan grup yang tidak dikenali: kondisinya tidak dapat dievaluasi.
+      text = typeof rule.conditionText === 'string' ? rule.conditionText.trim() : '';
+      active = null;
+    }
+    return { kind: kind, text: text, active: active };
+  }
+
+  // Kondisi pada @import: kueri media dan supports().
+  function importConditions(view, rule) {
+    var out = [];
+    var media = rule.media;
+    if (media && typeof media.mediaText === 'string' && media.mediaText.trim()) {
+      out.push({ kind: 'media', text: media.mediaText.trim(), active: evalMedia(view, media.mediaText.trim()) });
+    }
+    if (typeof rule.supportsText === 'string' && rule.supportsText.trim()) {
+      out.push({ kind: 'supports', text: rule.supportsText.trim(), active: evalSupports(view, rule.supportsText.trim()) });
+    }
+    return out;
+  }
+
+  function conditionsInactive(list) {
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].active === false) return true;
+    }
+    return false;
+  }
+
+  function conditionsUnevaluated(list) {
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].active === null) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Kumpulkan setiap deklarasi custom property pada sebuah selector :root.
+   * Tidak ada deklarasi yang dibuang karena selector dan propertinya sama
+   * dengan deklarasi lain: urutan, !important, dan lapisan dicatat, dan
+   * penentuan nilai efektif diserahkan pada kaskade browser.
+   */
+  function collectCustomPropsFromStyle(style, selector, ctx, conditions) {
+    if (!style || ctx.list.length >= MAX_ROOT_TOKENS) return;
+    for (var i = 0; i < style.length && ctx.list.length < MAX_ROOT_TOKENS; i++) {
       var prop = style[i];
       if (!prop || prop.slice(0, 2) !== '--') continue;
       var value = String(style.getPropertyValue(prop) || '').trim();
       if (!value) continue;
-      var key = selector + ' ' + prop;
-      if (map[key]) continue;
+      var important = false;
+      try {
+        important = String(style.getPropertyPriority(prop) || '') === 'important';
+      } catch (err) {
+        important = false;
+      }
       var rgba = parseColor(value);
-      var token = {
+      ctx.list.push({
         name: prop,
         value: value,
         selector: selector,
-        hex: rgba && rgba.a > 0 ? formatHex(rgba.a < 1 ? compositeOver(rgba, WHITE) : rgba) : null
-      };
-      map[key] = token;
-      order.push(token);
+        hex: rgba && rgba.a > 0 ? formatHex(rgba.a < 1 ? compositeOver(rgba, WHITE) : rgba) : null,
+        important: important,
+        // Sumber stylesheet: -1 = gaya inline <html>, selain itu indeks
+        // pada document.styleSheets.
+        sheet: ctx.sheet,
+        href: ctx.href,
+        conditions: conditions.slice(),
+        // Diisi resolveRootTokens(): true = sama dengan nilai efektif :root,
+        // false = tidak efektif, null = kandidat (kaskade belum dievaluasi).
+        effective: null,
+        effectiveValue: null
+      });
     }
   }
 
-  function walkCssRules(rules, map, order, depth) {
-    if (!rules || depth > 6 || order.length >= MAX_ROOT_TOKENS) return;
-    for (var i = 0; i < rules.length && order.length < MAX_ROOT_TOKENS; i++) {
+  function walkCssRules(rules, ctx, depth, conditions) {
+    if (!rules) return;
+    if (depth > MAX_RULE_DEPTH) {
+      // Batas kedalaman berarti masih mungkin ada deklarasi yang belum dibaca.
+      // Jangan biarkan deklarasi yang terlihat diklaim sebagai pemenang cascade.
+      ctx.incomplete = true;
+      return;
+    }
+    if (ctx.list.length >= MAX_ROOT_TOKENS) {
+      ctx.truncated = true;
+      return;
+    }
+    for (var i = 0; i < rules.length && ctx.list.length < MAX_ROOT_TOKENS; i++) {
       var rule = rules[i];
       if (!rule) continue;
-      if (rule.type === 1) {
-        if (!isRootSelector(rule.selectorText)) continue;
-        var sels = String(rule.selectorText).split(',').map(function (s) { return s.trim(); });
-        for (var s = 0; s < sels.length; s++) {
-          if (isRootSelector(sels[s])) collectCustomPropsFromStyle(rule.style, sels[s], map, order);
-        }
-      } else if (rule.type === 3) {
-        // @import: stylesheet yang diimpor dapat dibaca bila same-origin/CORS.
-        try {
+      // Satu aturan yang gagal dibaca (mis. SecurityError pada stylesheet
+      // lintas asal) tidak menghentikan penelusuran aturan lain.
+      try {
+        var kind = ruleKind(rule);
+        if (kind === 'style') {
+          if (!isRootSelector(rule.selectorText)) continue;
+          var sels = String(rule.selectorText).split(',').map(function (s) { return s.trim(); });
+          for (var s = 0; s < sels.length; s++) {
+            if (isRootSelector(sels[s])) collectCustomPropsFromStyle(rule.style, sels[s], ctx, conditions);
+          }
+        } else if (kind === 'import') {
+          // @import: stylesheet yang diimpor dapat dibaca bila same-origin/CORS.
+          var importedConditions = conditions.concat(importConditions(ctx.view, rule));
+          if (conditionsInactive(importedConditions)) continue;
           var imported = rule.styleSheet;
-          if (imported && imported.cssRules) walkCssRules(imported.cssRules, map, order, depth + 1);
-        } catch (err) {
-          // Stylesheet lintas asal tanpa CORS: cssRules melempar SecurityError.
+          if (imported && imported.cssRules) {
+            var outerHref = ctx.href;
+            try {
+              if (imported.href) ctx.href = imported.href;
+              walkCssRules(imported.cssRules, ctx, depth + 1, importedConditions);
+            } finally {
+              ctx.href = outerHref;
+            }
+          }
+        } else {
+          // @media, @supports, @layer, @container, @scope, @starting-style,
+          // dan aturan grup lain. Kondisi dievaluasi dengan API browser; yang
+          // tidak aktif dilewati, yang tidak dapat dievaluasi tetap dibaca
+          // sebagai kandidat.
+          var next = conditions.concat(groupCondition(ctx.view, rule, kind));
+          if (conditionsInactive(next)) continue;
+          walkCssRules(rule.cssRules, ctx, depth + 1, next);
         }
-      } else {
-        // @media, @supports, @layer, @container, @scope, @starting-style.
-        // Chromium mengembalikan type 0 untuk aturan grup baru (bukan 4/12),
-        // jadi penelusuran tidak boleh bergantung pada nomor type. Akses
-        // cssRules dilakukan di dalam try agar satu grup yang gagal dibaca
-        // tidak menghentikan penelusuran aturan lain pada stylesheet itu.
-        try {
-          var inner = rule.cssRules;
-          if (inner) walkCssRules(inner, map, order, depth + 1);
-        } catch (err) {
-          // Aturan grup yang tidak dapat dibaca: lewati.
-        }
+      } catch (err) {
+        // Aturan yang tidak dapat dibaca: lewati, tetapi jangan mengklaim
+        // sumber yang terlihat sebagai pemenang cascade secara pasti.
+        ctx.incomplete = true;
       }
     }
+  }
+
+  // Computed style <html> untuk membaca nilai efektif menurut kaskade browser.
+  function rootComputedStyle(ctx) {
+    try {
+      if (!ctx.doc || !ctx.doc.documentElement || !ctx.view || typeof ctx.view.getComputedStyle !== 'function') return null;
+      var cs = ctx.view.getComputedStyle(ctx.doc.documentElement);
+      return cs && typeof cs.getPropertyValue === 'function' ? cs : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // Apakah selector sebuah deklarasi cocok dengan <html> saat ini: true,
+  // false, atau null bila tidak dapat dievaluasi (selector tidak valid atau
+  // matches() tidak tersedia).
+  function selectorMatchesRoot(ctx, token) {
+    if (token.sheet === -1 || token.selector === ':root (inline)') return true;
+    var root = ctx.doc && ctx.doc.documentElement;
+    if (!root || typeof root.matches !== 'function') return token.selector === ':root' || token.selector === 'html' ? true : null;
+    try { return !!root.matches(token.selector); } catch (err) { return null; }
+  }
+
+  /**
+   * Tandai setiap deklarasi terhadap nilai efektif :root. Kaskade (urutan,
+   * spesifisitas, !important, lapisan, kueri media) dievaluasi oleh browser
+   * lewat getComputedStyle(); deklarasi yang nilainya tidak sama dengan nilai
+   * efektif, atau yang kaskadenya belum dapat dievaluasi, tetap kandidat.
+   */
+  function resolveRootTokens(ctx) {
+    var cs = rootComputedStyle(ctx);
+    var cache = Object.create(null);
+    var list = ctx.list;
+    var selectorMatches = [];
+    var i;
+    for (i = 0; i < list.length; i++) {
+      var name = list[i].name;
+      if (!hasOwn(cache, name)) {
+        var value = null;
+        if (cs) {
+          try {
+            var raw = cs.getPropertyValue(name);
+            value = raw === null || raw === undefined ? '' : String(raw).trim();
+          } catch (err) { value = null; }
+        }
+        cache[name] = value;
+      }
+      list[i].effectiveValue = cache[name];
+      selectorMatches[i] = selectorMatchesRoot(ctx, list[i]);
+    }
+
+    // getComputedStyle() dapat mengembalikan nilai hasil substitusi var().
+    // Jika tidak ada deklarasi yang nilainya sama dengan hasil komputasi,
+    // jangan menyimpulkan semua deklarasi sebagai tertimpa: sumber pemenang
+    // mungkin berada pada stylesheet/rule yang tidak terbaca atau nilai
+    // deklarasinya telah diselesaikan browser. Dalam keadaan ini semuanya
+    // tetap kandidat.
+    var hasKnownEffectiveDeclaration = Object.create(null);
+    for (i = 0; i < list.length; i++) {
+      var candidate = list[i];
+      if (selectorMatches[i] === true &&
+          !conditionsUnevaluated(candidate.conditions) &&
+          candidate.effectiveValue !== null &&
+          candidate.effectiveValue !== '' &&
+          candidate.value === candidate.effectiveValue) {
+        hasKnownEffectiveDeclaration[candidate.name] = true;
+      }
+    }
+
+    for (i = 0; i < list.length; i++) {
+      var tok = list[i];
+      var selectorMatch = selectorMatches[i];
+      if (selectorMatch === false) tok.effective = false;
+      else if (selectorMatch === null || tok.effectiveValue === null || conditionsUnevaluated(tok.conditions)) tok.effective = null;
+      else if (tok.effectiveValue === '') tok.effective = false;
+      else if (!hasKnownEffectiveDeclaration[tok.name]) tok.effective = null;
+      else if (tok.value !== tok.effectiveValue) tok.effective = false;
+      // Pemindaian yang tidak lengkap tidak dapat membuktikan deklarasi mana
+      // yang menang, tetapi deklarasi yang nilainya berbeda dari nilai efektif
+      // pasti bukan pemenang dan tetap tertimpa.
+      else if (ctx.incomplete || ctx.truncated) tok.effective = null;
+      else {
+        // getComputedStyle() tidak mengungkap deklarasi pemenang. Bila ada
+        // deklarasi lain dengan nilai identik atau sumber yang belum dapat
+        // dievaluasi, jangan mengklaim salah satunya sebagai pemenang.
+        var ambiguous = false;
+        for (var j = 0; j < list.length; j++) {
+          if (j === i || list[j].name !== tok.name || selectorMatches[j] === false) continue;
+          if (selectorMatches[j] === null || conditionsUnevaluated(list[j].conditions) || list[j].value === tok.effectiveValue) {
+            ambiguous = true;
+            break;
+          }
+        }
+        tok.effective = ambiguous ? null : true;
+      }
+    }
+    return list;
   }
 
   function collectRootTokens(doc) {
-    var map = Object.create(null);
-    var order = [];
+    var ctx = {
+      doc: doc,
+      view: (doc && doc.defaultView) || window,
+      list: [],
+      sheet: -1,
+      href: '',
+      incomplete: false,
+      truncated: false
+    };
     if (doc && doc.documentElement && doc.documentElement.style) {
-      collectCustomPropsFromStyle(doc.documentElement.style, ':root (inline)', map, order);
+      collectCustomPropsFromStyle(doc.documentElement.style, ':root (inline)', ctx, []);
     }
     var sheets = (doc && doc.styleSheets) || [];
-    for (var i = 0; i < sheets.length && order.length < MAX_ROOT_TOKENS; i++) {
+    for (var i = 0; i < sheets.length && ctx.list.length < MAX_ROOT_TOKENS; i++) {
+      ctx.sheet = i;
       try {
-        walkCssRules(sheets[i].cssRules, map, order, 0);
+        ctx.href = sheets[i].href || '';
       } catch (err) {
-        // Stylesheet lintas asal tanpa CORS tidak dapat dibaca cssRules-nya.
+        ctx.href = '';
+      }
+      try {
+        walkCssRules(sheets[i].cssRules, ctx, 0, []);
+      } catch (err) {
+        // Sumber CSS yang tidak terbaca membuat pembuktian pemenang cascade
+        // tidak lengkap; deklarasi yang terlihat tetap menjadi kandidat.
+        ctx.incomplete = true;
       }
     }
-    return order;
+    if (ctx.list.length >= MAX_ROOT_TOKENS) ctx.truncated = true;
+    return resolveRootTokens(ctx);
+  }
+
+  // Label status untuk UI dan ekspor.
+  function tokenStatusLabel(tok) {
+    if (!tok || !hasOwn(tok, 'effective')) return '';
+    if (tok.effective === true) return 'efektif';
+    if (tok.effective === false) return tok.effectiveValue === '' ? 'tidak berlaku' : 'tertimpa';
+    return 'kandidat';
+  }
+
+  function tokenConditionsText(tok) {
+    var list = (tok && tok.conditions) || [];
+    var parts = [];
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      if (!c) continue;
+      parts.push(c.text ? '@' + c.kind + ' ' + sanitizeSourceText(c.text) : '@' + c.kind);
+    }
+    return parts.join(' · ');
+  }
+
+  // Penyaringan sumber ekspor terpisah dari inspeksi DOM. URL halaman dan
+  // stylesheet dapat membawa kredensial meskipun tidak berasal dari atribut.
+  var SOURCE_REDACTED = '(disensor)';
+
+  function sourceNameTokens(name) {
+    return String(name || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  }
+
+  function sourceNameIsSecret(name) {
+    var tokens = sourceNameTokens(name);
+    var words = { token: 1, secret: 1, password: 1, passwd: 1, auth: 1, authorization: 1, session: 1, csrf: 1, xsrf: 1, credential: 1, credentials: 1, apikey: 1, bearer: 1, signature: 1, sig: 1, privatekey: 1, accesskey: 1, otp: 1, nonce: 1 };
+    for (var i = 0; i < tokens.length; i++) {
+      if (words[tokens[i]]) return true;
+      if (i > 0 && words[tokens[i - 1] + tokens[i]]) return true;
+    }
+    return /(?:accesstoken|refreshtoken|clientsecret|privatekey|apikey|csrftoken|xsrftoken)s?$/.test(String(name || '').replace(/[^a-z0-9]/gi, '').toLowerCase());
+  }
+
+  function sourceLooksSecret(value) {
+    var v = String(value || '').trim();
+    if (v.length < 16) return false;
+    return /eyJ[\w-]{4,}\.eyJ[\w-]{4,}\.[\w-]*/.test(v) ||
+      /(?:Bearer|Basic)\s+[\w-.~+/]{16,}=*/i.test(v) ||
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(v) ||
+      /^(?:sk|pk|rk)_(?:live|test)_[\w]{10,}$/.test(v) ||
+      /^gh[pousr]_[\w]{20,}$/.test(v) ||
+      /^github_pat_[\w]{20,}$/.test(v) ||
+      /^xox[baprs]-[\w-]{10,}$/.test(v) ||
+      /^AKIA[0-9A-Z]{16}$/.test(v) ||
+      /^AIza[\w-]{35}$/.test(v) ||
+      /^[A-Fa-f0-9]{32,}$/.test(v) ||
+      (v.length >= 40 && /^[\w\-+/=]+$/.test(v) && /\d/.test(v) && /[a-z]/.test(v) && /[A-Z]/.test(v));
+  }
+
+  function sanitizeSourceUrl(value) {
+    var redactNextPathSegment = false;
+    return String(value || '')
+      .replace(/([?&#])([^?&#=\s]+)=([^&#\s]*)/g, function (match, sep, name, raw) {
+        var decodedName = name;
+        var decodedValue = raw;
+        try {
+          decodedName = decodeURIComponent(name.replace(/\+/g, ' '));
+        } catch (err) {
+          // Nama tidak valid sebagai URI: periksa apa adanya.
+        }
+        try {
+          decodedValue = decodeURIComponent(raw.replace(/\+/g, ' '));
+        } catch (err) {
+          // Nilai tidak valid sebagai URI: periksa apa adanya.
+        }
+        return sourceNameIsSecret(decodedName) || sourceLooksSecret(decodedValue) ? sep + name + '=' + SOURCE_REDACTED : match;
+      })
+      // Token dapat muncul langsung sebagai segmen path, atau sebagai nilai
+      // setelah segmen bernama token/access_token/session dan sejenisnya.
+      .replace(/(^|\/)([^/?#\s]+)/g, function (match, slash, segment) {
+        var decoded = segment;
+        try {
+          decoded = decodeURIComponent(segment);
+        } catch (err) {
+          // Segmen tidak valid sebagai URI: periksa apa adanya.
+        }
+        var redact = sourceLooksSecret(decoded) || redactNextPathSegment;
+        redactNextPathSegment = !redact && sourceNameIsSecret(decoded);
+        return redact ? slash + SOURCE_REDACTED : match;
+      })
+      .replace(/(\/\/[^/?#\s]*:)([^@/?#\s]+)(@)/g, '$1' + SOURCE_REDACTED + '$3');
+  }
+
+  function sanitizeSourceText(value) {
+    var text = sanitizeSourceUrl(value);
+    if (sourceLooksSecret(text)) return SOURCE_REDACTED;
+    return text
+      .replace(/((?:Bearer|Basic)\s+)[\w-.~+/]{16,}=*/gi, '$1' + SOURCE_REDACTED)
+      .replace(/(eyJ[\w-]{4,}\.eyJ[\w-]{4,}\.)[\w-]*/g, '$1' + SOURCE_REDACTED)
+      .replace(/\b(?:gh[pousr]_[\w]{20,}|github_pat_[\w]{20,}|AKIA[0-9A-Z]{16}|AIza[\w-]{35})\b/g, SOURCE_REDACTED);
+  }
+
+  function sanitizeCssSelector(selector) {
+    return String(selector || '')
+      .replace(/(\[\s*([^\s~|^$*!=\]]+)\s*(?:[~|^$*]?=)\s*)(?:(["'])(.*?)\3|([^\s\]]+))(\s*[is]?\s*\])/gi, function (match, prefix, name, quote, quotedValue, bareValue, suffix) {
+        var value = quote ? quotedValue : bareValue;
+        if (!sourceNameIsSecret(name) && !sourceLooksSecret(value)) return match;
+        return prefix + (quote ? quote + SOURCE_REDACTED + quote : SOURCE_REDACTED) + suffix;
+      })
+      // Id dan class dalam selector adalah nama, bukan nilai: hanya yang
+      // berbentuk kredensial yang disensor (mis. class berawalan ghp_).
+      .replace(/([#.])([A-Za-z0-9_-]{1,})/g, function (match, prefix, value) {
+        return sourceLooksSecret(value) ? prefix + SOURCE_REDACTED : match;
+      });
+  }
+
+  // Nilai warna polos tidak mungkin menjadi kredensial.
+  function isPlainColorValue(value) {
+    var rgba = parseColor(String(value === null || value === undefined ? '' : value));
+    return !!(rgba && rgba.a > 0);
+  }
+
+  /**
+   * Nilai token untuk ditampilkan dan diekspor. Token yang menghasilkan warna
+   * (nilai atau nilai efektifnya berupa warna polos) tidak dapat memuat
+   * kredensial, sehingga nama seperti --auth-color atau --token-color tidak
+   * membuat warnanya ikut disensor. Untuk nilai lain, nama token dipakai
+   * sebagai petunjuk karena kredensial pendek tidak terlihat dari bentuknya.
+   */
+  function safeTokenValue(token, value) {
+    if (!token) return '';
+    var raw = value === undefined ? token.value : value;
+    if (isPlainColorValue(token.value) || isPlainColorValue(token.effectiveValue)) return raw;
+    if (sourceNameIsSecret(token.name) || sourceLooksSecret(raw)) return SOURCE_REDACTED;
+    return sanitizeSourceText(raw);
+  }
+
+  function safeRootTokenForExport(token) {
+    var copy = {};
+    Object.keys(token || {}).forEach(function (key) { copy[key] = token[key]; });
+    copy.value = safeTokenValue(token);
+    if (copy.effectiveValue !== null && copy.effectiveValue !== undefined) {
+      copy.effectiveValue = safeTokenValue(token, copy.effectiveValue);
+    }
+    copy.selector = sanitizeCssSelector(copy.selector);
+    copy.href = sanitizeSourceUrl(copy.href);
+    copy.conditions = (copy.conditions || []).map(function (condition) {
+      var next = {};
+      Object.keys(condition || {}).forEach(function (key) { next[key] = condition[key]; });
+      if (next.text) next.text = sanitizeSourceText(next.text);
+      return next;
+    });
+    return copy;
+  }
+
+  // Keterangan sumber lengkap: selector, !important, kondisi, stylesheet, status.
+  function tokenSourceText(tok) {
+    var parts = [];
+    if (!tok) return '';
+    if (tok.selector) parts.push(sanitizeCssSelector(tok.selector));
+    if (tok.important) parts.push('!important');
+    var conds = tokenConditionsText(tok);
+    if (conds) parts.push(conds);
+    if (tok.sheet === -1) parts.push('gaya inline <html>');
+    else if (tok.href) parts.push(sanitizeSourceUrl(tok.href));
+    else if (typeof tok.sheet === 'number') parts.push('stylesheet #' + (tok.sheet + 1));
+    var label = tokenStatusLabel(tok);
+    if (label) parts.push(label);
+    return parts.join(' · ');
   }
 
   function scanPagePalette(doc, options) {
@@ -895,6 +1339,9 @@
     if (doc.body && doc.body !== doc.documentElement) nodes.push(doc.body);
     var scope = doc.body || doc.documentElement;
     if (scope && scope.querySelectorAll) {
+      // querySelectorAll('*') tidak menembus shadow root (terbuka maupun
+      // tertutup) dan tidak menjangkau dokumen iframe, jadi warna yang hanya
+      // dipakai di dalamnya tidak masuk palet.
       var descendants = scope.querySelectorAll('*');
       for (var n = 0; n < descendants.length; n++) nodes.push(descendants[n]);
     }
@@ -1018,7 +1465,7 @@
     var list = Array.isArray(colors) ? colors : [];
     var lines = [];
     lines.push('/* Inspect Copy — Detektor Warna');
-    if (meta && meta.url) lines.push('   Sumber: ' + safeComment(meta.url));
+    if (meta && meta.url) lines.push('   Sumber: ' + safeComment(sanitizeSourceUrl(meta.url)));
     lines.push('   Diekspor: ' + new Date().toISOString() + ' */');
     lines.push(':root {');
     if (list.length) {
@@ -1033,23 +1480,99 @@
     } else {
       lines.push('  /* Belum ada warna untuk diekspor */');
     }
-    if (tokens && tokens.length) {
+    var picked = pickRootTokens(tokens);
+    if (picked.primary.length) {
       lines.push('');
       lines.push('  /* Token asli :root */');
-      var seen = Object.create(null);
-      for (var t = 0; t < tokens.length; t++) {
-        var tok = tokens[t];
-        if (!/^--[A-Za-z0-9_-]+$/.test(tok.name) || seen[tok.name]) continue;
-        seen[tok.name] = true;
+      for (var t = 0; t < picked.primary.length; t++) {
+        var entry = picked.primary[t];
         // Nilai deklarasi disalin apa adanya: safeComment() mengganti '*/'
         // menjadi '* /' sehingga merusak nilai yang sah (mis. url("a*/b.png")).
         // Nilai dari stylesheet sudah valid sebagai nilai deklarasi; hanya
         // teks komentar yang perlu dinetralkan.
-        lines.push('  ' + tok.name + ': ' + tok.value + ';');
+        var entryValue = safeTokenValue(entry);
+        lines.push('  ' + entry.name + ': ' + entryValue + ';' +
+          (entry.note ? ' /* ' + safeComment(entry.note) + ' */' : ''));
       }
     }
     lines.push('}');
+    if (picked.others.length) {
+      // Deklarasi lain untuk token yang sama tidak dibuang: dicatat sebagai
+      // kandidat di luar blok :root agar tidak mengubah nilai efektif.
+      lines.push('');
+      lines.push('/* Deklarasi lain untuk token yang sama (kandidat / tidak efektif saat ini), sumber dicatat:');
+      for (var o = 0; o < picked.others.length; o++) {
+        var other = picked.others[o];
+        var otherValue = safeTokenValue(other);
+        lines.push('   ' + safeComment(other.name + ': ' + otherValue + ';' +
+          (other.important ? ' !important' : '') + '  <- ' + (tokenSourceText(other) || '(tanpa sumber)')));
+      }
+      lines.push('*/');
+    }
     return lines.join('\n');
+  }
+
+  /**
+   * Pilih satu deklarasi per nama token untuk blok :root: nilai yang sama
+   * dengan nilai efektif :root bila ada. Deklarasi lain dikembalikan sebagai
+   * kandidat. Token tanpa informasi kaskade (riwayat lama) memakai deklarasi
+   * pertama seperti sebelumnya.
+   */
+  function pickRootTokens(tokens) {
+    var primary = [];
+    var others = [];
+    var groups = Object.create(null);
+    var order = [];
+    var i;
+    for (i = 0; i < (tokens || []).length; i++) {
+      var tok = tokens[i];
+      if (!tok || !/^--[A-Za-z0-9_-]+$/.test(tok.name)) continue;
+      if (!groups[tok.name]) {
+        groups[tok.name] = [];
+        order.push(tok.name);
+      }
+      groups[tok.name].push(tok);
+    }
+    for (i = 0; i < order.length; i++) {
+      var candidates = groups[order[i]];
+      var chosen = null;
+      var note = '';
+      var evaluated = false;
+      for (var c = 0; c < candidates.length; c++) {
+        if (hasOwn(candidates[c], 'effective')) { evaluated = true; break; }
+      }
+      if (evaluated) {
+        // Yang terakhir dalam urutan sumber bila beberapa bernilai identik.
+        for (var e = candidates.length - 1; e >= 0; e--) {
+          if (candidates[e].effective === true) { chosen = candidates[e]; break; }
+        }
+        if (!chosen) {
+          var effectiveValue = candidates[0].effectiveValue;
+          if (typeof effectiveValue === 'string') {
+            if (effectiveValue !== '') {
+              // Nilai efektif tidak sama dengan deklarasi mana pun (mis. var()
+              // sudah disubstitusi): ekspor nilai efektifnya.
+              chosen = { name: order[i], value: effectiveValue };
+              note = 'nilai efektif :root (dihitung browser)';
+            }
+            // '' = tidak ada yang berlaku pada :root: semua tetap kandidat.
+          } else {
+            // Kaskade tidak dapat dievaluasi: pakai deklarasi aktif pertama.
+            for (var a = 0; a < candidates.length; a++) {
+              if (!conditionsUnevaluated(candidates[a].conditions || [])) { chosen = candidates[a]; break; }
+            }
+            if (!chosen) chosen = candidates[0];
+          }
+        }
+      } else {
+        chosen = candidates[0];
+      }
+      for (var k = 0; k < candidates.length; k++) {
+        if (candidates[k] !== chosen) others.push(candidates[k]);
+      }
+      if (chosen) primary.push({ name: order[i], value: chosen.value, note: note });
+    }
+    return { primary: primary, others: others };
   }
 
   function buildHexList(colors) {
@@ -1061,8 +1584,8 @@
       {
         tool: 'Inspect Copy — Detektor Warna',
         exportedAt: new Date().toISOString(),
-        url: scan.url,
-        title: scan.title,
+        url: sanitizeSourceUrl(scan.url),
+        title: sanitizeSourceText(scan.title),
         elementsScanned: scan.elementsScanned,
         truncated: !!scan.truncated,
         colors: scan.colors.map(function (c) {
@@ -1074,7 +1597,7 @@
             roles: { teks: c.teks || 0, latar: c.latar || 0, batas: c.batas || 0, svg: c.svg || 0 }
           };
         }),
-        rootTokens: scan.rootTokens || []
+        rootTokens: (scan.rootTokens || []).map(safeRootTokenForExport)
       },
       null,
       2
@@ -3072,13 +3595,17 @@
       html += '<div class="icc-empty">Tidak ada custom property <code>--*</code> pada <code>:root</code> / <code>html</code> yang dapat dibaca (stylesheet lintas asal tanpa CORS dilewati).</div>';
     } else {
       html += '<div class="icc-list">' + scan.rootTokens.map(function (tok) {
-        var decl = tok.name + ': ' + tok.value + ';';
+        var displayValue = safeTokenValue(tok);
+        var displaySelector = sanitizeCssSelector(tok.selector);
+        var decl = tok.name + ': ' + displayValue + ';';
         return '<div class="icc-item">' +
           (tok.hex
             ? '<button type="button" class="icc-sw-btn" data-act="inspect-hex" data-hex="' + tok.hex + '" data-role="token" title="Periksa ' + tok.hex + '" aria-label="Periksa warna ' + esc(tok.name) + '"><span class="icc-sw" style="background:' + tok.hex + '"></span></button>'
             : '<span class="icc-sw icc-sw-empty" title="Token non-warna">—</span>') +
-          '<span class="icc-item-main"><span class="icc-item-title icc-token-name">' + esc(tok.name) + '</span>' +
-          '<span class="icc-item-sub icc-token-val">' + esc(tok.value) + ' · ' + esc(tok.selector) + '</span></span>' +
+          '<span class="icc-item-main"><span class="icc-item-title icc-token-name">' + esc(tok.name) +
+            (tokenStatusLabel(tok) ? ' <span class="icc-muted">' + esc(tokenStatusLabel(tok)) + '</span>' : '') + '</span>' +
+          '<span class="icc-item-sub icc-token-val" title="' + esc(tokenSourceText(tok)) + '">' + esc(displayValue) + ' · ' + esc(displaySelector) +
+            (tokenConditionsText(tok) ? ' · ' + esc(tokenConditionsText(tok)) : '') + '</span></span>' +
           (tok.hex ? '<span class="icc-item-hex">' + tok.hex + '</span>' : '') +
           '<button type="button" class="icc-mini-copy" data-act="copy-text" data-copy="' + esc(decl) + '" data-label="Token ' + esc(tok.name) + '" title="Salin deklarasi" aria-label="Salin deklarasi ' + esc(tok.name) + '">' + ICONS.copy + '</button>' +
         '</div>';
@@ -3675,6 +4202,13 @@
       hasOwnText: hasOwnText,
       isRootSelector: isRootSelector,
       collectRootTokens: collectRootTokens,
+      tokenStatusLabel: tokenStatusLabel,
+      tokenConditionsText: tokenConditionsText,
+      tokenSourceText: tokenSourceText,
+      sanitizeSourceUrl: sanitizeSourceUrl,
+      sanitizeCssSelector: sanitizeCssSelector,
+      resolveRootTokens: resolveRootTokens,
+      renderPalette: renderPalette,
       scanPagePalette: scanPagePalette,
       buildCssVariables: buildCssVariables,
       buildHexList: buildHexList,

@@ -134,8 +134,10 @@ test('selector dan XPath mempertahankan huruf besar-kecil tag SVG', () => {
   assert.equal(hooks.localTag(gradient), 'linearGradient');
   assert.equal(hooks.shortXPath(gradient), '/html/body/svg/defs/linearGradient');
   // Selector huruf kecil tidak akan cocok dengan elemen SVG di dokumen HTML,
-  // jadi hasil yang benar harus mempertahankan 'linearGradient'.
-  assert.equal(hooks.buildSelector(gradient), 'body > svg > defs > linearGradient');
+  // jadi hasil yang benar harus mempertahankan 'linearGradient'. Rantai
+  // berhenti pada leluhur pertama yang membuat selector unik.
+  assert.equal(hooks.buildSelector(gradient), 'defs > linearGradient');
+  assertResolves(document, hooks.buildSelector(gradient), gradient);
 
   const html = document.createElement('div');
   assert.equal(hooks.localTag(html), 'div');
@@ -190,6 +192,704 @@ test('content.css tidak lagi memakai selector [data-ui]', () => {
   assert.ok(!/\[data-ui\]/.test(css));
   assert.ok(/html\.ic-on \[data-ic-ui\]/.test(css));
   assert.ok(/html\.ic-color-picking \[data-ic-color-host\]/.test(css));
+});
+
+/* ------------------------------------------------- selector unik & fallback */
+
+/** Selector yang dihasilkan harus menunjuk tepat satu elemen: target itu sendiri. */
+function assertResolves(document, selector, el) {
+  assert.equal(typeof selector, 'string');
+  const list = document.querySelectorAll(selector);
+  assert.equal(list.length, 1, 'selector harus cocok tepat satu elemen: ' + selector);
+  assert.equal(list[0], el, 'selector harus menunjuk target: ' + selector);
+}
+
+/** Bangun pohon uji: map nama -> elemen. */
+function buildTree(document, spec) {
+  const nodes = {};
+  const make = (name, tag, parent) => {
+    const el = document.createElement(tag);
+    nodes[name] = el;
+    parent.appendChild(el);
+    return el;
+  };
+  for (const [name, tag, parentName] of spec) make(name, tag, parentName ? nodes[parentName] : document.body);
+  return nodes;
+}
+
+test('selector mengutamakan ID dan atribut pengenal yang stabil', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [
+    ['outer', 'div', null], ['inner', 'section', 'outer'], ['btn', 'button', 'inner'],
+    ['mail', 'input', null], ['hero', 'div', null], ['link', 'a', null]
+  ]);
+  n.outer.id = 'app';
+  n.inner.id = 'inner';
+  n.btn.id = 'save';
+  n.btn.setAttribute('data-testid', 'save-button');
+  n.mail.setAttribute('name', 'email');
+  n.hero.className = 'hero-banner';
+  n.link.setAttribute('href', '/about');
+
+  // ID sudah unik: tidak perlu leluhur atau atribut lain.
+  assert.equal(hooks.buildSelector(n.btn), '#save');
+  // Atribut stabil lebih dulu daripada class umum dan struktur.
+  assert.equal(hooks.buildSelector(n.mail), '[name="email"]');
+  // Class yang hanya dipakai satu elemen di dokumen boleh berdiri sendiri.
+  assert.equal(hooks.buildSelector(n.hero), '.hero-banner');
+  assert.equal(hooks.buildSelector(n.link), '[href="/about"]');
+  for (const name of Object.keys(n)) assertResolves(document, hooks.buildSelector(n[name]), n[name]);
+});
+
+test('selector tanpa ID memakai rantai berpenanda dan berhenti saat unik', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [
+    ['main', 'main', null], ['card', 'div', 'main'], ['title', 'h3', 'card'], ['text', 'p', 'card'],
+    ['other', 'span', 'main']
+  ]);
+  n.card.className = 'card';
+  n.title.className = 'card-title';
+  // Class card-title dipakai dua elemen, jadi bukan identitas tunggal.
+  n.other.className = 'card-title';
+  assert.equal(hooks.buildSelector(n.title), 'div.card > h3.card-title');
+  assert.equal(hooks.buildSelector(n.text), 'div.card > p');
+  assertResolves(document, hooks.buildSelector(n.title), n.title);
+  assertResolves(document, hooks.buildSelector(n.text), n.text);
+});
+
+test('banyak elemen dengan class sama tetap menghasilkan selector unik', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [['list', 'ul', null], ['a', 'li', 'list'], ['b', 'li', 'list'], ['c', 'li', 'list']]);
+  for (const key of ['a', 'b', 'c']) n[key].className = 'item';
+
+  const selectors = ['a', 'b', 'c'].map((key) => hooks.buildSelector(n[key]));
+  assert.deepEqual(selectors, ['ul > li.item:nth-of-type(1)', 'ul > li.item:nth-of-type(2)', 'ul > li.item:nth-of-type(3)']);
+  ['a', 'b', 'c'].forEach((key, i) => assertResolves(document, selectors[i], n[key]));
+});
+
+test('struktur DOM identik dibedakan lewat posisi, bukan class', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [
+    ['wrap', 'div', null],
+    ['card1', 'div', 'wrap'], ['t1', 'h3', 'card1'], ['p1', 'p', 'card1'],
+    ['card2', 'div', 'wrap'], ['t2', 'h3', 'card2'], ['p2', 'p', 'card2']
+  ]);
+  for (const key of ['card1', 'card2']) n[key].className = 'card';
+  for (const key of ['t1', 't2']) n[key].className = 'card-title';
+  for (const key of ['p1', 'p2']) n[key].className = 'card-text';
+
+  // Class card-title dipakai dua elemen, jadi tidak boleh menjadi satu-satunya
+  // identitas; posisi saudara yang membedakannya.
+  assert.equal(hooks.buildSelector(n.t1), 'div.card:nth-of-type(1) > h3.card-title');
+  assert.equal(hooks.buildSelector(n.t2), 'div.card:nth-of-type(2) > h3.card-title');
+  for (const key of Object.keys(n)) assertResolves(document, hooks.buildSelector(n[key]), n[key]);
+});
+
+test('ID ganda tidak dipakai mentah: selector memakai tag atau struktur', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [['box', 'div', null], ['chip', 'span', null]]);
+  n.box.id = 'dup';
+  n.chip.id = 'dup';
+
+  // '#dup' cocok dua elemen, jadi ditolak; 'div#dup' hanya cocok satu.
+  assert.equal(hooks.buildSelector(n.box), 'div#dup');
+  assert.equal(hooks.buildSelector(n.chip), 'span#dup');
+  assertResolves(document, hooks.buildSelector(n.box), n.box);
+  assertResolves(document, hooks.buildSelector(n.chip), n.chip);
+
+  // Leluhur ber-id ganda juga tidak boleh membuat selector ambigu.
+  const m = buildTree(document, [['g1', 'div', null], ['g2', 'div', null], ['c1', 'b', 'g1'], ['c2', 'b', 'g2']]);
+  m.g1.id = 'g';
+  m.g2.id = 'g';
+  for (const key of ['c1', 'c2']) assertResolves(document, hooks.buildSelector(m[key]), m[key]);
+  assert.notEqual(hooks.buildSelector(m.c1), hooks.buildSelector(m.c2));
+});
+
+test('karakter khusus pada ID, class, dan atribut di-escape dengan benar', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [
+    ['colon', 'div', null], ['digit', 'div', null], ['tailwind', 'div', null],
+    ['quoted', 'button', null], ['plain', 'span', null]
+  ]);
+  n.colon.id = 'a:b.c';
+  n.digit.id = '123';
+  n.tailwind.className = 'w-[138px]';
+  n.quoted.setAttribute('data-testid', 'a"b\\c');
+  n.plain.className = 'md:flex';
+
+  assert.equal(hooks.buildSelector(n.colon), '#a\\:b\\.c');
+  assert.equal(hooks.buildSelector(n.digit), '#\\31 23');
+  assert.equal(hooks.buildSelector(n.tailwind), '.w-\\[138px\\]');
+  assert.equal(hooks.buildSelector(n.quoted), '[data-testid="a\\"b\\\\c"]');
+  // Class khusus yang tidak unik tidak dipakai; rantai memakai class yang
+  // di-escape dan tetap diverifikasi.
+  const selector = hooks.buildSelector(n.plain);
+  assert.ok(selector.indexOf('md\\:flex') >= 0, selector);
+  for (const key of Object.keys(n)) assertResolves(document, hooks.buildSelector(n[key]), n[key]);
+});
+
+test('fallback escId tanpa CSS.escape menghasilkan selector yang sama', () => {
+  const withCss = loadContent();
+  const withoutCss = loadContent({ noCssEscape: true });
+  const setup = (document) => {
+    const n = buildTree(document, [['a', 'div', null], ['b', 'div', null], ['c', 'input', null]]);
+    n.a.id = 'a:b.c';
+    n.b.id = '123';
+    n.c.setAttribute('name', 'x"y');
+    return n;
+  };
+  const first = setup(withCss.document);
+  const second = setup(withoutCss.document);
+  for (const key of ['a', 'b', 'c']) {
+    const selector = withoutCss.hooks.buildSelector(second[key]);
+    assert.equal(selector, withCss.hooks.buildSelector(first[key]));
+    assertResolves(withoutCss.document, selector, second[key]);
+  }
+});
+
+test('selector dibangun ulang mengikuti perubahan DOM', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [['list', 'ul', null], ['first', 'li', 'list']]);
+  n.first.className = 'item';
+  // Saat class item masih unik di dokumen, selector terpendek adalah class itu.
+  const before = hooks.buildSelector(n.first);
+  assert.equal(before, '.item');
+
+  // DOM berubah: elemen kembar disisipkan sehingga selector lama tidak unik.
+  const clone = document.createElement('li');
+  clone.className = 'item';
+  n.list.appendChild(clone);
+  assert.equal(document.querySelectorAll(before).length, 2);
+
+  // Selector baru tetap menunjuk elemen target, bukan saudara barunya.
+  const after = hooks.buildSelector(n.first);
+  assert.equal(after, 'ul > li.item:nth-of-type(1)');
+  assertResolves(document, after, n.first);
+  assertResolves(document, hooks.buildSelector(clone), clone);
+});
+
+test('elemen yang tidak terpasang tidak mendapat selector tebakan', () => {
+  const { hooks, document } = loadContent();
+  const detached = document.createElement('div');
+  detached.id = 'lepas';
+  detached.className = 'card';
+  const parent = document.createElement('section');
+  parent.appendChild(detached);
+
+  assert.equal(hooks.buildSelector(detached), null);
+  assert.equal(hooks.selectorFailure(detached), 'elemen tidak terpasang di dokumen');
+  const identity = hooks.identityBlock(detached);
+  assert.ok(identity.includes('(gagal: elemen tidak terpasang di dokumen)'), identity);
+  // Baris Selector tidak boleh memuat selector tebakan (label Tag boleh).
+  const selectorLine = identity.split('\n').find((line) => line.indexOf('Selector') >= 0);
+  assert.ok(!selectorLine.includes('#lepas'), selectorLine);
+
+  // Blok CSS tidak boleh memakai selector yang tidak terbukti.
+  const css = hooks.cssRule(detached);
+  assert.ok(css.startsWith('/* elemen tidak terpasang di dokumen */\n'), css);
+  assert.ok(!css.includes('{'), css);
+  assert.ok(css.includes('display: block;'), css);
+});
+
+test('setiap elemen terpasang menghasilkan selector yang menunjuk tepat dirinya', () => {
+  const { hooks, document } = loadContent();
+  const n = buildTree(document, [
+    ['root', 'div', null], ['nav', 'nav', 'root'], ['ul', 'ul', 'nav'], ['li1', 'li', 'ul'], ['li2', 'li', 'ul'],
+    ['a1', 'a', 'li1'], ['a2', 'a', 'li2'], ['table', 'table', 'root'], ['tbody', 'tbody', 'table'],
+    ['tr1', 'tr', 'tbody'], ['tr2', 'tr', 'tbody'], ['td1', 'td', 'tr1'], ['td2', 'td', 'tr2'],
+    ['form', 'form', null], ['pw', 'input', 'form'], ['mail', 'input', 'form'], ['area', 'textarea', 'form']
+  ]);
+  n.root.id = 'app';
+  n.ul.className = 'menu flex';
+  n.li1.className = 'item';
+  n.li2.className = 'item active';
+  n.a1.setAttribute('href', '/satu');
+  n.a2.setAttribute('href', '/dua');
+  n.td1.className = 'w-[138px]';
+  n.td2.className = 'w-[138px]';
+  n.pw.setAttribute('type', 'password');
+  n.mail.setAttribute('name', 'email');
+  n.area.className = 'md:flex';
+
+  const all = document.querySelectorAll('*');
+  const seen = new Set();
+  let checked = 0;
+  for (const el of all) {
+    if (el.closest && el.closest('[data-ic-ui],[data-ic-color-host]')) continue; // UI ekstensi
+    const selector = hooks.buildSelector(el);
+    assert.ok(selector, 'selector harus ada untuk <' + el.localName + '>');
+    assertResolves(document, selector, el);
+    assert.ok(!seen.has(selector), 'selector harus berbeda antar elemen: ' + selector);
+    seen.add(selector);
+    checked++;
+  }
+  assert.ok(checked >= 16, 'halaman uji harus memuat seluruh elemen');
+});
+
+/* --------------------------------------------- Shadow DOM & iframe (batas) */
+
+/** Pasang elemen di dalam shadow root host (open atau closed). */
+function shadowChild(document, host, tag, attrs, root) {
+  const shadow = root || host.shadowRoot || host.attachShadow({ mode: 'open' });
+  const node = document.createElement(tag);
+  for (const name of Object.keys(attrs || {})) node.setAttribute(name, attrs[name]);
+  shadow.appendChild(node);
+  return node;
+}
+
+test('elemen di dalam open shadow root tidak mendapat selector dokumen', () => {
+  const { hooks, document } = loadContent();
+  const host = withAttrs(document, 'div', { id: 'host' });
+  const inner = shadowChild(document, host, 'button', { id: 'didalam', class: 'tombol' });
+
+  assert.equal(inner.isConnected, true);
+  assert.equal(hooks.buildSelector(inner), null);
+  assert.equal(hooks.selectorFailure(inner), 'elemen berada di dalam shadow root');
+  // Selector dokumen tidak pernah menunjuk elemen di dalam shadow root.
+  assert.equal(document.querySelectorAll('#didalam').length, 0);
+  assert.equal(document.querySelectorAll('.tombol').length, 0);
+  // Host tetap mendapat selector dokumen yang terbukti unik.
+  assert.equal(hooks.buildSelector(host), '#host');
+  assertResolves(document, '#host', host);
+});
+
+test('shadow root bersarang: batas tetap berlaku dan alasan gagal eksplisit', () => {
+  const { hooks, api, document } = loadContent();
+  const outerHost = withAttrs(document, 'div', { id: 'luar' });
+  const outer = outerHost.attachShadow({ mode: 'open' });
+  const innerHost = shadowChild(document, outerHost, 'section', { id: 'tengah' }, outer);
+  const inner = innerHost.attachShadow({ mode: 'open' });
+  const deep = shadowChild(document, innerHost, 'span', { id: 'dalam' }, inner);
+
+  assert.equal(hooks.buildSelector(deep), null);
+  assert.equal(hooks.selectorFailure(deep), 'elemen berada di dalam shadow root');
+  // Rantai host: dalam → tengah → luar → dokumen.
+  assert.equal(deep.getRootNode().host, innerHost);
+  assert.equal(innerHost.getRootNode().host, outerHost);
+  assert.equal(outerHost.getRootNode(), document);
+
+  // Laporan menyebut alasan gagalnya, bukan selector tebakan.
+  const payload = api.buildPayload(deep, 'lengkap');
+  assert.ok(payload.includes('(gagal: elemen berada di dalam shadow root)'), payload);
+  assert.ok(!/Selector\s+: #dalam/.test(payload), payload);
+  assert.ok(!/Selector\s+: span/.test(payload), payload);
+});
+
+test('hover dan klik pada elemen di dalam open shadow root menyasar host', () => {
+  const copied = [];
+  const { document, api } = loadContent({ clipboard: { writeText: (text) => { copied.push(text); return Promise.resolve(); } } });
+  const host = withAttrs(document, 'div', { id: 'host', class: 'kartu' });
+  const inner = shadowChild(document, host, 'button', { id: 'didalam' });
+  inner.textContent = 'Beli';
+
+  api.activate();
+  // Event dari dalam shadow root di-retarget ke host; composedPath() memuat
+  // elemen asli. Mode salin memakai e.target, jadi yang disalin adalah host.
+  const path = [inner, host.shadowRoot, host, document.body, document.documentElement];
+  document.dispatch('mousemove', makeEvent('mousemove', { target: host, composedPath: () => path, clientX: 10, clientY: 10 }));
+  document.dispatch('click', makeEvent('click', { target: host, composedPath: () => path, clientX: 10, clientY: 10 }));
+
+  assert.equal(copied.length, 1);
+  assert.ok(copied[0].includes('<div#host.kartu>'), copied[0]);
+  assert.match(copied[0], /Selector\s+: #host/);
+  assert.ok(!copied[0].includes('didalam'), copied[0]);
+  assert.ok(!copied[0].includes('Beli'), copied[0]);
+});
+
+test('closed shadow root tidak dapat diakses dari halaman', () => {
+  const { hooks, document } = loadContent();
+  const host = withAttrs(document, 'div', { id: 'tertutup' });
+  const root = host.attachShadow({ mode: 'closed' });
+  const inner = shadowChild(document, host, 'p', { id: 'rahasia' }, root);
+
+  assert.equal(host.shadowRoot, null);
+  assert.equal(document.querySelector('#rahasia'), null);
+  // Elemen di dalamnya (bila dirujuk lewat API) tetap gagal secara eksplisit.
+  assert.equal(hooks.buildSelector(inner), null);
+  assert.equal(hooks.selectorFailure(inner), 'elemen berada di dalam shadow root');
+  // Host tetap dapat diinspeksi seperti elemen biasa.
+  assert.equal(hooks.buildSelector(host), '#tertutup');
+});
+
+test('elemen iframe diinspeksi sebagai elemen; dokumen di dalamnya tidak dijangkau', () => {
+  const { hooks, document } = loadContent();
+  const frame = withAttrs(document, 'iframe', { id: 'bingkai', src: 'https://situs.test/isi', title: 'Bingkai' });
+
+  const selector = hooks.buildSelector(frame);
+  assertResolves(document, selector, frame);
+  assert.match(hooks.attributeBlock(frame), /src\s+: https:\/\/situs\.test\/isi/);
+  // Tidak ada atribut atau konten dokumen iframe yang ikut terbawa.
+  assert.ok(!hooks.outerHtml(frame).text.includes('contentDocument'));
+});
+
+/* ------------------------------------------------------ atribut sensitif */
+
+/** Buat elemen dengan atribut dan pasang ke dokumen. */
+function withAttrs(document, tag, attrs, parent) {
+  const node = document.createElement(tag);
+  for (const name of Object.keys(attrs || {})) node.setAttribute(name, attrs[name]);
+  (parent || document.body).appendChild(node);
+  return node;
+}
+
+test('nilai input password tidak pernah masuk hasil inspeksi', () => {
+  const { hooks, document } = loadContent();
+  const pw = withAttrs(document, 'input', { type: 'password', name: 'pw', value: 'rahasia-123', placeholder: 'Kata sandi' });
+
+  const block = hooks.attributeBlock(pw);
+  assert.ok(!block.includes('rahasia-123'), block);
+  assert.match(block, /value\s+: \(disensor\)/);
+  // Nama dan petunjuk kolom tetap tersedia: hanya nilainya yang disensor.
+  assert.match(block, /name\s+: pw/);
+  assert.match(block, /placeholder\s+: Kata sandi/);
+
+  const html = hooks.outerHtml(pw).text;
+  assert.ok(!html.includes('rahasia-123'), html);
+  assert.ok(html.includes('value="(disensor)"'), html);
+  assert.ok(html.includes('type="password"'), html);
+});
+
+test('nilai input text biasa dan input hidden non-rahasia tetap disalin', () => {
+  const { hooks, document } = loadContent();
+  const city = withAttrs(document, 'input', { type: 'text', name: 'city', value: 'Medan' });
+  const step = withAttrs(document, 'input', { type: 'hidden', name: 'step', value: '2' });
+
+  const block = hooks.attributeBlock(city);
+  assert.match(block, /value\s+: Medan/);
+  assert.ok(hooks.outerHtml(city).text.includes('value="Medan"'));
+  assert.match(hooks.attributeBlock(step), /value\s+: 2/);
+  assert.ok(hooks.outerHtml(step).text.includes('value="2"'));
+});
+
+test('input hidden pembawa token disensor, parameter form tetap utuh', () => {
+  const { hooks, document } = loadContent();
+  const csrf = withAttrs(document, 'input', { type: 'hidden', name: 'csrf_token', value: 'abc123xyz' });
+  const session = withAttrs(document, 'input', { type: 'hidden', name: 'session_id', value: 'sess-987' });
+
+  assert.ok(!hooks.attributeBlock(csrf).includes('abc123xyz'));
+  assert.ok(!hooks.outerHtml(csrf).text.includes('abc123xyz'));
+  assert.ok(!hooks.attributeBlock(session).includes('sess-987'));
+  assert.ok(!hooks.outerHtml(session).text.includes('sess-987'));
+});
+
+test('atribut data-token, data-secret, data-password, data-api-key disensor', () => {
+  const { hooks, document } = loadContent();
+  const el = withAttrs(document, 'div', {
+    id: 'kotak',
+    'data-token': 'tok-1',
+    'data-secret': 'sec-2',
+    'data-password': 'pw-3',
+    'data-api-key': 'key-4',
+    'data-id': '42',
+    'data-state': 'open'
+  });
+
+  const block = hooks.attributeBlock(el);
+  for (const secret of ['tok-1', 'sec-2', 'pw-3', 'key-4']) assert.ok(!block.includes(secret), block);
+  for (const name of ['data-token', 'data-secret', 'data-password', 'data-api-key']) {
+    assert.match(block, new RegExp(name + '\\s+: \\(disensor\\)'));
+  }
+  // Atribut data-* non-sensitif tetap tersedia.
+  assert.match(block, /data-id\s+: 42/);
+  assert.match(block, /data-state\s+: open/);
+
+  const html = hooks.outerHtml(el).text;
+  for (const secret of ['tok-1', 'sec-2', 'pw-3', 'key-4']) assert.ok(!html.includes(secret), html);
+  assert.ok(html.includes('data-id="42"'), html);
+});
+
+test('nama atribut yang mirip tetapi tidak rahasia tidak ikut disensor', () => {
+  const { hooks, document } = loadContent();
+  assert.equal(hooks.isSecretName('data-author'), false);
+  assert.equal(hooks.isSecretName('data-key'), false);
+  assert.equal(hooks.isSecretName('data-tokens'), true);
+  assert.equal(hooks.isSecretName('data-tokenizer'), false);
+  assert.equal(hooks.isSecretName('data-session'), true);
+  assert.equal(hooks.isSecretName('data-csrf-token'), true);
+  assert.equal(hooks.isSecretName('data-authorization'), true);
+  assert.equal(hooks.isSecretName('data-api-key'), true);
+  assert.equal(hooks.isSecretName('data-apiKey'), true);
+  assert.equal(hooks.isSecretName('data-accessToken'), true);
+  assert.equal(hooks.isSecretName('name'), false);
+  assert.equal(hooks.isSecretName('aria-label'), false);
+  assert.equal(hooks.isSecretName('autocomplete'), false);
+  assert.equal(hooks.isSecretName('contenteditable'), false);
+
+  const el = withAttrs(document, 'div', {
+    'data-author': 'Budi',
+    'data-key': 'item-1',
+    'data-tokenizer': 'word',
+    title: 'Token diskon'
+  });
+  const block = hooks.attributeBlock(el);
+  assert.match(block, /data-author\s+: Budi/);
+  assert.match(block, /data-key\s+: item-1/);
+  assert.match(block, /data-tokenizer\s+: word/);
+  assert.match(block, /title\s+: Token diskon/);
+});
+
+test('nilai berbentuk token disensor walau nama atributnya biasa', () => {
+  const { hooks, document } = loadContent();
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk';
+  const el = withAttrs(document, 'div', {
+    'data-config': jwt,
+    'data-hash': 'd41d8cd98f00b204e9800998ecf8427e',
+    'data-note': 'konfigurasi halaman',
+    'data-code': 'ABC-123'
+  });
+  const block = hooks.attributeBlock(el);
+  assert.ok(!block.includes(jwt), block);
+  assert.ok(!block.includes('d41d8cd98f00b204e9800998ecf8427e'), block);
+  assert.match(block, /data-note\s+: konfigurasi halaman/);
+  assert.match(block, /data-code\s+: ABC-123/);
+
+  assert.equal(hooks.looksSecret(jwt), true);
+  assert.equal(hooks.looksSecret('Bearer abcdefghijklmnopqrstuvwxyz012345'), true);
+  assert.equal(hooks.looksSecret('ghp_abcdefghijklmnopqrstuvwxyz0123456789'), true);
+  assert.equal(hooks.looksSecret('AKIAIOSFODNN7EXAMPLE'), true);
+  assert.equal(hooks.looksSecret('rahasia-123'), false);
+  assert.equal(hooks.looksSecret('ini teks biasa yang cukup panjang'), false);
+  assert.equal(hooks.looksSecret('w-[138px]'), false);
+});
+
+test('konteks kolom: nama, autocomplete, aria-label, dan placeholder', () => {
+  const { hooks, document } = loadContent();
+  const cases = [
+    { type: 'text', name: 'password', value: 'v1' },
+    { type: 'text', name: 'user_password', value: 'v2' },
+    { type: 'text', name: 'kode', autocomplete: 'one-time-code', value: 'v3' },
+    { type: 'text', name: 'card', autocomplete: 'cc-number', value: 'v4' },
+    { type: 'text', name: 'x', 'aria-label': 'Password', value: 'v5' },
+    { type: 'text', name: 'y', placeholder: 'Masukkan kata sandi', value: 'v6' },
+    { type: 'text', name: 'z', placeholder: 'Kode OTP', value: 'v7' },
+    { type: 'text', name: 'cvv', value: 'v8' },
+    { type: 'hidden', name: 'csrf', value: 'v9' },
+    { type: 'hidden', name: '_csrf', value: 'v10' }
+  ];
+  for (const attrs of cases) {
+    const el = withAttrs(document, 'input', attrs);
+    assert.equal(hooks.isSecretField(el), true, JSON.stringify(attrs));
+    assert.ok(!hooks.attributeBlock(el).includes(attrs.value), JSON.stringify(attrs));
+  }
+  const safe = withAttrs(document, 'input', { type: 'email', name: 'email', autocomplete: 'email', value: 'budi@example.test', placeholder: 'Email Anda' });
+  assert.equal(hooks.isSecretField(safe), false);
+  assert.match(hooks.attributeBlock(safe), /value\s+: budi@example\.test/);
+  // Label dan petunjuk bukan rahasia: nilainya tetap disalin.
+  assert.match(hooks.attributeBlock(safe), /placeholder\s+: Email Anda/);
+});
+
+test('parameter URL bernama rahasia disensor, URL lain tidak berubah', () => {
+  const { hooks, document } = loadContent();
+  assert.equal(
+    hooks.scrubUrl('https://x.test/cb?access_token=abc123&state=ok'),
+    'https://x.test/cb?access_token=(disensor)&state=ok'
+  );
+  assert.equal(
+    hooks.scrubUrl('https://cdn.test/a.png?X-Amz-Signature=deadbeef&v=2'),
+    'https://cdn.test/a.png?X-Amz-Signature=(disensor)&v=2'
+  );
+  assert.equal(
+    hooks.scrubUrl('https://x.test/#id_token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc'),
+    'https://x.test/#id_token=(disensor)'
+  );
+  assert.equal(hooks.scrubUrl('https://user:rahasia@x.test/a'), 'https://user:(disensor)@x.test/a');
+  assert.equal(hooks.scrubUrl('https://x.test/a?page=2&sort=asc#top'), 'https://x.test/a?page=2&sort=asc#top');
+  assert.equal(hooks.scrubUrl('/lokal/berkas.pdf'), '/lokal/berkas.pdf');
+
+  const link = withAttrs(document, 'a', { href: 'https://x.test/cb?access_token=abc123&state=ok', 'data-id': '1' });
+  const block = hooks.attributeBlock(link);
+  assert.ok(!block.includes('abc123'), block);
+  assert.match(block, /href\s+: https:\/\/x\.test\/cb\?access_token=\(disensor\)&state=ok/);
+  assert.ok(!hooks.outerHtml(link).text.includes('abc123'));
+});
+
+test('atribut non-sensitif yang diperlukan untuk inspeksi tetap tersedia', () => {
+  const { hooks, document } = loadContent();
+  const el = withAttrs(document, 'img', {
+    id: 'foto',
+    class: 'avatar bulat',
+    role: 'img',
+    src: '/img/foto.png',
+    alt: 'Foto profil',
+    title: 'Profil',
+    'aria-label': 'Foto profil pengguna',
+    'data-testid': 'avatar'
+  });
+  const block = hooks.attributeBlock(el);
+  for (const expected of ['id', 'class', 'role', 'src', 'alt', 'title', 'aria-label', 'data-testid']) {
+    assert.match(block, new RegExp('\\b' + expected + '\\s+: '));
+  }
+  assert.ok(block.includes('/img/foto.png'));
+  assert.ok(block.includes('Foto profil pengguna'));
+});
+
+test('meta csrf-token dan param token disensor; meta deskripsi tetap utuh', () => {
+  const { hooks, document } = loadContent();
+  const meta = withAttrs(document, 'meta', { name: 'csrf-token', content: 'tok-meta-1' });
+  const desc = withAttrs(document, 'meta', { name: 'description', content: 'Halo dunia' });
+  const param = withAttrs(document, 'param', { name: 'token', value: 'tok-param-1' });
+
+  assert.ok(!hooks.outerHtml(meta).text.includes('tok-meta-1'));
+  assert.ok(hooks.outerHtml(meta).text.includes('content="(disensor)"'));
+  assert.ok(hooks.outerHtml(desc).text.includes('content="Halo dunia"'));
+  assert.ok(!hooks.outerHtml(param).text.includes('tok-param-1'));
+});
+
+test('contenteditable berlabel password: teksnya disensor di keluaran HTML', () => {
+  const { hooks, document } = loadContent();
+  const secret = withAttrs(document, 'div', { contenteditable: 'true', role: 'textbox', 'aria-label': 'Password' });
+  secret.textContent = 'hunter2';
+  const note = withAttrs(document, 'div', { contenteditable: 'true', role: 'textbox', 'aria-label': 'Catatan' });
+  note.textContent = 'catatan biasa';
+
+  assert.ok(!hooks.outerHtml(secret).text.includes('hunter2'));
+  assert.ok(hooks.outerHtml(secret).text.includes('(disensor)'));
+  assert.ok(hooks.outerHtml(note).text.includes('catatan biasa'));
+  // Elemen asli di halaman tidak berubah.
+  assert.equal(secret.textContent, 'hunter2');
+});
+
+test('nilai sensitif di elemen bersarang tidak bocor lewat HTML elemen induk', () => {
+  const { hooks, document } = loadContent();
+  const form = withAttrs(document, 'form', { id: 'login', action: '/masuk' });
+  withAttrs(document, 'input', { type: 'password', name: 'pw', value: 'rahasia-123' }, form);
+  withAttrs(document, 'input', { type: 'text', name: 'user', value: 'budi' }, form);
+  const box = withAttrs(document, 'div', { 'data-token': 'tok-bersarang' }, form);
+  box.textContent = 'teks biasa';
+
+  const html = hooks.outerHtml(form).text;
+  assert.ok(!html.includes('rahasia-123'), html);
+  assert.ok(!html.includes('tok-bersarang'), html);
+  assert.ok(html.includes('value="budi"'), html);
+  assert.ok(html.includes('teks biasa'), html);
+  assert.ok(html.includes('id="login"'), html);
+  // Halaman asli tidak dimodifikasi oleh sanitasi.
+  assert.equal(form.querySelector('input').getAttribute('value'), 'rahasia-123');
+  assert.equal(box.getAttribute('data-token'), 'tok-bersarang');
+});
+
+test('textarea kredensial: teks di dalamnya disensor, textarea biasa tetap utuh', () => {
+  const { hooks, document } = loadContent();
+  const secret = withAttrs(document, 'textarea', { name: 'password' });
+  secret.textContent = 'hunter2';
+  const note = withAttrs(document, 'textarea', { name: 'catatan' });
+  note.textContent = 'catatan biasa';
+
+  assert.ok(!hooks.outerHtml(secret).text.includes('hunter2'));
+  assert.ok(hooks.outerHtml(secret).text.includes('(disensor)'));
+  assert.ok(hooks.outerHtml(note).text.includes('catatan biasa'));
+  assert.equal(secret.textContent, 'hunter2');
+});
+
+test('atribut sensitif di dalam SVG disensor pada keluaran aset', () => {
+  const { hooks, document } = loadContent();
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 10 10');
+  svg.setAttribute('data-token', 'tok-svg');
+  document.body.appendChild(svg);
+  const rect = document.createElementNS(SVG_NS, 'rect');
+  rect.setAttribute('data-secret', 'sec-svg');
+  rect.setAttribute('fill', '#ff0000');
+  svg.appendChild(rect);
+
+  const assets = hooks.assetBlock(svg);
+  assert.ok(!assets.includes('tok-svg'), assets);
+  assert.ok(!assets.includes('sec-svg'), assets);
+  assert.ok(assets.includes('fill="#ff0000"'), assets);
+  assert.equal(svg.getAttribute('data-token'), 'tok-svg');
+});
+
+test('nilai sensitif tidak dipakai sebagai kandidat selector', () => {
+  const { hooks, document } = loadContent();
+  const link = withAttrs(document, 'a', { href: 'https://x.test/cb?access_token=abc123', class: 'tautan' });
+  const selector = hooks.buildSelector(link);
+  assert.ok(!selector.includes('abc123'), selector);
+  assert.ok(!selector.includes('access_token'), selector);
+  assertResolves(document, selector, link);
+});
+
+test('ID dan class berbentuk kredensial tidak bocor melalui selector, XPath, atribut, HTML, atau mode Tailwind', () => {
+  const { hooks, document, api } = loadContent();
+  const secretId = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
+  const secretClass = 'ghp_ijklmnopqrstuvwxyz0123456789abcdef';
+  const el = withAttrs(document, 'div', { id: secretId, class: 'kartu ' + secretClass });
+  const selector = hooks.buildSelector(el);
+  const xpath = hooks.shortXPath(el);
+  const attrs = hooks.attributeBlock(el);
+  const html = hooks.outerHtml(el).text;
+
+  assert.ok(!selector.includes(secretId), selector);
+  assert.ok(!xpath.includes(secretId), xpath);
+  assert.ok(!attrs.includes(secretId), attrs);
+  assert.ok(!attrs.includes(secretClass), attrs);
+  assert.ok(attrs.includes('kartu'), attrs);
+  assert.ok(!html.includes(secretId), html);
+  assert.ok(!html.includes(secretClass), html);
+  assertResolves(document, selector, el);
+
+  for (const mode of ['lengkap', 'tailwind', 'css', 'html', 'aset']) {
+    const text = api.buildPayload(el, mode);
+    assert.ok(!text.includes(secretId), mode + ': ' + text);
+    assert.ok(!text.includes(secretClass), mode + ': ' + text);
+  }
+});
+
+test('nama id dan class yang hanya berbunyi seperti kredensial tetap utuh', () => {
+  const { hooks, document, api } = loadContent();
+  const el = withAttrs(document, 'div', { id: 'session', class: 'token keyword' });
+  const attrs = hooks.attributeBlock(el);
+  const html = hooks.outerHtml(el).text;
+  const tailwind = api.buildPayload(el, 'tailwind');
+
+  assert.ok(attrs.includes('session'), attrs);
+  assert.ok(attrs.includes('token keyword'), attrs);
+  assert.ok(html.includes('id="session"'), html);
+  assert.ok(html.includes('class="token keyword"'), html);
+  assert.equal(hooks.buildSelector(el), '#session');
+  assert.ok(tailwind.includes('class bawaan'), tailwind);
+  assert.ok(tailwind.includes('token keyword'), tailwind);
+});
+
+test('hasil akhir clipboard tidak memuat nilai sensitif pada semua mode', () => {
+  const copied = [];
+  const { document, api } = loadContent({ clipboard: { writeText: (text) => { copied.push(text); return Promise.resolve(); } } });
+  const form = withAttrs(document, 'form', { id: 'login' });
+  const pw = withAttrs(document, 'input', { type: 'password', name: 'pw', value: 'rahasia-123' }, form);
+  withAttrs(document, 'input', { type: 'text', name: 'user', value: 'budi' }, form);
+  form.setAttribute('data-token', 'tok-form');
+  const secrets = ['rahasia-123', 'tok-form'];
+
+  const modes = ['lengkap', 'css', 'html', 'tailwind', 'aset'];
+  api.activate();
+  modes.forEach((mode) => {
+    api.setMode(mode);
+    document.dispatch('click', makeEvent('click', { target: pw, clientX: 5, clientY: 5 }));
+  });
+  // Klik elemen induk: nilai sensitif di subtree harus tetap disensor.
+  modes.forEach((mode) => {
+    api.setMode(mode);
+    document.dispatch('click', makeEvent('click', { target: form, clientX: 5, clientY: 5 }));
+  });
+  assert.equal(copied.length, modes.length * 2);
+  copied.forEach((text, index) => {
+    const label = (index < modes.length ? 'input/' : 'form/') + modes[index % modes.length];
+    for (const secret of secrets) assert.ok(!text.includes(secret), label + ': ' + text);
+  });
+  // Mode lengkap untuk input password: atribut non-sensitif tetap ada.
+  assert.match(copied[0], /type\s+: password/);
+  assert.match(copied[0], /name\s+: pw/);
+  assert.match(copied[0], /value\s+: \(disensor\)/);
+  // Mode HTML untuk input password.
+  assert.ok(copied[2].includes('<input type="password" name="pw" value="(disensor)">'), copied[2]);
+  // Mode lengkap untuk form: data-token disensor, nilai non-sensitif di subtree tetap ada.
+  const formLengkap = copied[modes.length];
+  assert.match(formLengkap, /data-token\s+: \(disensor\)/);
+  assert.ok(formLengkap.includes('id="login"'), formLengkap);
+  assert.ok(formLengkap.includes('value="budi"'), formLengkap);
+  // Mode HTML untuk form.
+  const formHtml = copied[modes.length + 2];
+  assert.ok(formHtml.includes('value="(disensor)"'), formHtml);
+  assert.ok(formHtml.includes('value="budi"'), formHtml);
 });
 
 /* ------------------------------------------------------------- clipboard */

@@ -19,42 +19,137 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 
 /* ------------------------------------------------------------- selector */
 
-// Selector majemuk yang didukung: tag, #id, .class, :nth-of-type(n), [attr],
-// [attr="nilai"]. Rantai hanya memakai combinator anak ('>').
+// Identifier CSS: huruf/angka/-/_/non-ASCII, atau escape (\: atau \31 ).
+function readIdent(s, i) {
+  let out = '';
+  const start = i;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '\\') {
+      const hex = /^[0-9a-fA-F]{1,6}[ \t\n\r\f]?/.exec(s.slice(i + 1));
+      if (hex) {
+        const cp = parseInt(hex[0].replace(/\s+$/, ''), 16);
+        out += cp === 0 || cp > 0x10ffff ? '\uFFFD' : String.fromCodePoint(cp);
+        i += 1 + hex[0].length;
+      } else if (i + 1 < s.length) {
+        out += s[i + 1];
+        i += 2;
+      } else {
+        return null;
+      }
+    } else if (/[\w\u0080-\uFFFF-]/.test(ch)) {
+      out += ch;
+      i++;
+    } else {
+      break;
+    }
+  }
+  return i > start ? { value: out, end: i } : null;
+}
+
+// Nilai string CSS di dalam tanda kutip (selector atribut), dengan escape.
+function readString(s, i) {
+  const quote = s[i];
+  let out = '';
+  let k = i + 1;
+  while (k < s.length) {
+    const c = s[k];
+    if (c === '\\') {
+      const hex = /^[0-9a-fA-F]{1,6}[ \t\n\r\f]?/.exec(s.slice(k + 1));
+      if (hex) {
+        const cp = parseInt(hex[0].replace(/\s+$/, ''), 16);
+        out += cp === 0 || cp > 0x10ffff ? '\uFFFD' : String.fromCodePoint(cp);
+        k += 1 + hex[0].length;
+      } else if (k + 1 < s.length) {
+        out += s[k + 1];
+        k += 2;
+      } else {
+        return null;
+      }
+    } else if (c === quote) {
+      return { value: out, end: k + 1 };
+    } else {
+      out += c;
+      k++;
+    }
+  }
+  return null;
+}
+
+// Selector majemuk yang didukung: tag, #id, .class, :nth-of-type(n),
+// :nth-child(n), [attr], [attr="nilai"] dan operator [~|^$*]=. Identifier dan
+// nilai mendukung escape CSS (\: , \31 , \").
 function parseCompound(text) {
   const s = String(text).trim();
   if (!s) return null;
-  const out = { tag: null, id: null, classes: [], nth: null, attrs: [] };
+  const out = { tag: null, id: null, classes: [], nth: null, nthChild: null, attrs: [] };
   let i = 0;
-  const tm = /^(?:[A-Za-z][\w-]*|\*)/.exec(s);
-  if (tm) {
-    out.tag = tm[0];
-    i = tm[0].length;
+  if (s[0] === '*') {
+    out.tag = '*';
+    i = 1;
+  } else if (/[A-Za-z_\\-]/.test(s[0] || '')) {
+    const t = readIdent(s, 0);
+    if (!t || /^[0-9]/.test(t.value)) return null;
+    out.tag = t.value;
+    i = t.end;
   }
   while (i < s.length) {
     const ch = s[i];
     if (ch === '#' || ch === '.') {
-      const m = /^[\w-]+/.exec(s.slice(i + 1));
+      const m = readIdent(s, i + 1);
       if (!m) return null;
-      if (ch === '#') out.id = m[0];
-      else out.classes.push(m[0]);
-      i += 1 + m[0].length;
+      if (ch === '#') out.id = m.value;
+      else out.classes.push(m.value);
+      i = m.end;
     } else if (ch === ':') {
-      const m = /^:nth-of-type\((\d+)\)/.exec(s.slice(i));
+      const m = /^:(nth-of-type|nth-child)\((\d+)\)/.exec(s.slice(i));
       if (!m) return null;
-      out.nth = Number(m[1]);
+      if (m[1] === 'nth-of-type') out.nth = Number(m[2]);
+      else out.nthChild = Number(m[2]);
       i += m[0].length;
     } else if (ch === '[') {
-      const m = /^\[\s*([\w-]+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]+))\s*)?\]/.exec(s.slice(i));
-      if (!m) return null;
-      const value = m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : m[5];
-      out.attrs.push({ name: m[1], op: m[2] || null, value: value === undefined ? null : value });
-      i += m[0].length;
+      const name = readIdent(s, i + 1);
+      if (!name) return null;
+      let j = name.end;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (s[j] === ']') {
+        out.attrs.push({ name: name.value, op: null, value: null });
+        i = j + 1;
+        continue;
+      }
+      const op = /^[~|^$*]?=/.exec(s.slice(j));
+      if (!op) return null;
+      j += op[0].length;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      const value = s[j] === '"' || s[j] === "'" ? readString(s, j) : readIdent(s, j);
+      if (!value) return null;
+      j = value.end;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (s[j] !== ']') return null;
+      out.attrs.push({ name: name.value, op: op[0], value: value.value });
+      i = j + 1;
     } else {
       return null;
     }
   }
   return out;
+}
+
+function matchAttr(el, a) {
+  // Nama atribut HTML tidak peka huruf; SVG/MathML peka huruf.
+  const name = el.namespaceURI === HTML_NS ? a.name.toLowerCase() : a.name;
+  if (!el.hasAttribute(name)) return false;
+  if (a.op === null) return true;
+  const actual = el.getAttribute(name);
+  switch (a.op) {
+    case '=': return actual === a.value;
+    case '~=': return actual.split(/\s+/).includes(a.value);
+    case '|=': return actual === a.value || actual.indexOf(a.value + '-') === 0;
+    case '^=': return a.value !== '' && actual.indexOf(a.value) === 0;
+    case '$=': return a.value !== '' && actual.slice(-a.value.length) === a.value;
+    case '*=': return a.value !== '' && actual.indexOf(a.value) >= 0;
+    default: return false;
+  }
 }
 
 function matchCompound(el, c) {
@@ -72,14 +167,19 @@ function matchCompound(el, c) {
   for (const cls of c.classes) {
     if (!el.classList.contains(cls)) return false;
   }
-  if (c.nth !== null) {
+  if (c.nth !== null || c.nthChild !== null) {
     const parent = el.parentElement;
-    const sibs = parent ? parent.children.filter((x) => x.tagName === el.tagName) : [el];
-    if (sibs.indexOf(el) + 1 !== c.nth) return false;
+    if (c.nth !== null) {
+      const sibs = parent ? parent.children.filter((x) => x.tagName === el.tagName) : [el];
+      if (sibs.indexOf(el) + 1 !== c.nth) return false;
+    }
+    if (c.nthChild !== null) {
+      const sibs = parent ? parent.children : [el];
+      if (sibs.indexOf(el) + 1 !== c.nthChild) return false;
+    }
   }
   for (const a of c.attrs) {
-    if (!el.hasAttribute(a.name)) return false;
-    if (a.op === '=' && el.getAttribute(a.name) !== a.value) return false;
+    if (!matchAttr(el, a)) return false;
   }
   return true;
 }
@@ -93,10 +193,45 @@ function matchChain(el, chain) {
   return true;
 }
 
+// Pisah string pada pemisah tingkat atas (tidak di dalam [...] atau string).
+function splitTopLevel(s, sep) {
+  const parts = [];
+  let depth = 0;
+  let quote = null;
+  let cur = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\') {
+      cur += ch + (s[i + 1] || '');
+      i++;
+      continue;
+    }
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '[') depth++;
+    if (ch === ']') depth = Math.max(0, depth - 1);
+    if (depth === 0 && ch === sep) {
+      parts.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  parts.push(cur);
+  return parts;
+}
+
 function parseSelector(selector) {
-  return String(selector)
-    .split(',')
-    .map((part) => part.split('>').map(parseCompound))
+  return splitTopLevel(String(selector), ',')
+    .map((part) => splitTopLevel(part, '>').map(parseCompound))
     .filter((chain) => chain.length > 0 && chain.every(Boolean));
 }
 
@@ -131,7 +266,8 @@ function closest(el, selector) {
 
 /* ----------------------------------------------------------------- node */
 
-function makeClassList() {
+// classList yang mencerminkan perubahannya ke atribut class (seperti DOM).
+function makeClassList(owner) {
   const list = [];
   const api = {
     add(...names) {
@@ -174,8 +310,36 @@ function makeClassList() {
   function sync() {
     for (let i = 0; i < list.length; i++) api[i] = list[i];
     for (let i = list.length; api[i] !== undefined; i++) delete api[i];
+    if (owner) owner.syncClassAttribute();
   }
   return api;
+}
+
+const VOID_TAGS = {
+  area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1, input: 1,
+  link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1
+};
+
+function escapeAttr(value) {
+  return String(value).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/\u00a0/g, '&nbsp;');
+}
+
+function escapeText(value) {
+  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\u00a0/g, '&nbsp;');
+}
+
+// Serialisasi HTML sederhana (cukup untuk menguji outerHTML dan sanitasi).
+function serializeNode(node) {
+  const tag = node.localName;
+  let open = '<' + tag;
+  for (const attr of node.attributes) open += ' ' + attr.name + '="' + escapeAttr(attr.value) + '"';
+  if (node.namespaceURI === HTML_NS && VOID_TAGS[tag]) return open + '>';
+  let inner = '';
+  for (const child of node.childNodes) {
+    if (child.nodeType === 1) inner += serializeNode(child);
+    else if (child.nodeType === 3) inner += escapeText(child.nodeValue);
+  }
+  return open + '>' + inner + '</' + tag + '>';
 }
 
 class StubElement {
@@ -187,8 +351,12 @@ class StubElement {
     // mempertahankan huruf seperti saat dibuat (linearGradient, clipPath).
     this.localName = this.namespaceURI === HTML_NS ? String(tagName).toLowerCase() : String(tagName);
     this.tagName = this.namespaceURI === HTML_NS ? String(tagName).toUpperCase() : String(tagName);
-    this.attributes = new Map();
-    this.classList = makeClassList();
+    // _attrs adalah sumber kebenaran; `attributes` adalah tampilan array-like
+    // (seperti NamedNodeMap) yang dipakai content.js.
+    this._attrs = new Map();
+    this.attributes = [];
+    this._syncingClass = false;
+    this.classList = makeClassList(this);
     this.children = [];
     this.childNodes = [];
     this.parentElement = null;
@@ -215,11 +383,11 @@ class StubElement {
   }
 
   get id() {
-    return this.attributes.has('id') ? this.attributes.get('id') : '';
+    return this._attrs.has('id') ? this._attrs.get('id') : '';
   }
 
   set id(value) {
-    this.attributes.set('id', String(value));
+    this.setAttribute('id', value);
   }
 
   get className() {
@@ -227,7 +395,7 @@ class StubElement {
   }
 
   set className(value) {
-    this.classList.reset(value);
+    this.setAttribute('class', value);
   }
 
   get textContent() {
@@ -261,27 +429,94 @@ class StubElement {
   }
 
   get isConnected() {
+    // Elemen di dalam shadow root terhubung bila host-nya terhubung.
     let node = this;
-    while (node.parentElement) node = node.parentElement;
-    return node === this.ownerDocument.documentElement;
+    while (node) {
+      if (node === this.ownerDocument.documentElement) return true;
+      if (node.parentElement) {
+        node = node.parentElement;
+      } else {
+        const root = node._root;
+        node = root && root.host ? root.host : null;
+      }
+    }
+    return false;
+  }
+
+  getRootNode() {
+    return this._root || this.ownerDocument;
+  }
+
+  _setAttrRaw(name, value) {
+    this._attrs.set(name, value);
+    const index = this.attributes.findIndex((a) => a.name === name);
+    const attr = { name, value };
+    if (index >= 0) this.attributes[index] = attr;
+    else this.attributes.push(attr);
+  }
+
+  /** Dipanggil classList setelah berubah: tulis nilai baru ke atribut class. */
+  syncClassAttribute() {
+    if (this._syncingClass) return;
+    this._syncingClass = true;
+    try {
+      this._setAttrRaw('class', this.className);
+    } finally {
+      this._syncingClass = false;
+    }
   }
 
   setAttribute(name, value) {
-    this.attributes.set(name, String(value));
-    if (name === 'class') this.classList.reset(value);
+    const text = String(value);
+    this._setAttrRaw(name, text);
+    if (name === 'class' && !this._syncingClass) {
+      this._syncingClass = true;
+      try {
+        this.classList.reset(text);
+      } finally {
+        this._syncingClass = false;
+      }
+    }
   }
 
   getAttribute(name) {
-    return this.attributes.has(name) ? this.attributes.get(name) : null;
+    return this._attrs.has(name) ? this._attrs.get(name) : null;
   }
 
   hasAttribute(name) {
-    return this.attributes.has(name);
+    return this._attrs.has(name);
   }
 
   removeAttribute(name) {
-    this.attributes.delete(name);
-    if (name === 'class') this.classList.reset('');
+    this._attrs.delete(name);
+    const index = this.attributes.findIndex((a) => a.name === name);
+    if (index >= 0) this.attributes.splice(index, 1);
+    if (name === 'class' && !this._syncingClass) {
+      this._syncingClass = true;
+      try {
+        this.classList.reset('');
+      } finally {
+        this._syncingClass = false;
+      }
+    }
+  }
+
+  cloneNode(deep) {
+    const copy = new StubElement(this.ownerDocument, this.localName, this.namespaceURI);
+    for (const attr of this.attributes) copy.setAttribute(attr.name, attr.value);
+    copy.computed = this.computed;
+    copy.rect = this.rect;
+    if (deep) {
+      for (const child of this.childNodes) {
+        if (child.nodeType === 1) copy.appendChild(child.cloneNode(true));
+        else if (child.nodeType === 3) copy.appendChild(this.ownerDocument.createTextNode(child.nodeValue));
+      }
+    }
+    return copy;
+  }
+
+  get outerHTML() {
+    return serializeNode(this);
   }
 
   appendChild(child) {
@@ -388,12 +623,17 @@ class StubElement {
 
   attachShadow(init) {
     const mode = (init && init.mode) || 'open';
+    const host = this;
     this._shadow = {
       mode,
+      // ShadowRoot: nodeType 11 dan host pemiliknya.
+      nodeType: 11,
+      host,
       children: [],
       appendChild(child) {
         this.children.push(child);
         child.parentElement = null;
+        child._root = this;
         return child;
       },
       querySelector() {
@@ -548,6 +788,10 @@ class StubDocument {
     return queryAll(this.documentElement, selector);
   }
 
+  getElementsByClassName(name) {
+    return descendants(this.documentElement).filter((el) => el.classList.contains(name));
+  }
+
   execCommand(command) {
     this.execCommandCalls.push(command);
     return this.execCommandResult;
@@ -614,13 +858,20 @@ const BASE_STYLE = {
   stroke: 'none'
 };
 
-/** CSSStyleDeclaration sederhana untuk menguji pembacaan token :root inline. */
-function makeStyleDeclaration(values) {
+/**
+ * CSSStyleDeclaration sederhana untuk menguji pembacaan token :root.
+ * `important` adalah daftar nama properti yang memakai !important.
+ */
+function makeStyleDeclaration(values, important) {
   const names = Object.keys(values);
+  const priority = new Set(important || []);
   const decl = {
     length: names.length,
     getPropertyValue(name) {
       return Object.prototype.hasOwnProperty.call(values, name) ? values[name] : '';
+    },
+    getPropertyPriority(name) {
+      return priority.has(name) ? 'important' : '';
     }
   };
   names.forEach((name, i) => {
@@ -630,16 +881,20 @@ function makeStyleDeclaration(values) {
 }
 
 /** Objek aturan CSS tiruan untuk menguji walkCssRules(). */
-function styleRule(selectorText, values) {
-  return { type: 1, selectorText, style: makeStyleDeclaration(values || {}) };
+function styleRule(selectorText, values, important) {
+  return { type: 1, selectorText, style: makeStyleDeclaration(values || {}, important) };
 }
 
-function groupRule(type, cssRules) {
-  return { type, cssRules };
+/**
+ * Aturan grup tiruan. `extra` meniru properti CSSOM aturan sungguhan
+ * (conditionText, containerQuery, name, constructor, dan sejenisnya).
+ */
+function groupRule(type, cssRules, extra) {
+  return Object.assign({ type, cssRules }, extra || {});
 }
 
-function importRule(styleSheet) {
-  const rule = { type: 3 };
+function importRule(styleSheet, extra) {
+  const rule = Object.assign({ type: 3 }, extra || {});
   Object.defineProperty(rule, 'styleSheet', {
     enumerable: true,
     get() {
@@ -651,6 +906,43 @@ function importRule(styleSheet) {
 }
 
 /* --------------------------------------------------------------- window */
+
+// CSS.escape sesuai algoritma CSSOM (https://drafts.csswg.org/cssom/#serialize-an-identifier).
+function cssEscape(value) {
+  const string = String(value);
+  const length = string.length;
+  let result = '';
+  const firstCodeUnit = string.charCodeAt(0);
+  for (let i = 0; i < length; i++) {
+    const codeUnit = string.charCodeAt(i);
+    if (codeUnit === 0x0000) {
+      result += '\uFFFD';
+      continue;
+    }
+    if (
+      (codeUnit >= 0x0001 && codeUnit <= 0x001f) ||
+      codeUnit === 0x007f ||
+      (i === 0 && codeUnit >= 0x0030 && codeUnit <= 0x0039) ||
+      (i === 1 && codeUnit >= 0x0030 && codeUnit <= 0x0039 && firstCodeUnit === 0x002d)
+    ) {
+      result += '\\' + codeUnit.toString(16) + ' ';
+      continue;
+    }
+    if (
+      codeUnit >= 0x0080 ||
+      codeUnit === 0x002d ||
+      codeUnit === 0x005f ||
+      (codeUnit >= 0x0030 && codeUnit <= 0x0039) ||
+      (codeUnit >= 0x0041 && codeUnit <= 0x005a) ||
+      (codeUnit >= 0x0061 && codeUnit <= 0x007a)
+    ) {
+      result += string.charAt(i);
+      continue;
+    }
+    result += '\\' + string.charAt(i);
+  }
+  return result;
+}
 
 function makeFakeImageClass(resources) {
   return class FakeImage {
@@ -721,10 +1013,21 @@ function createWindow(doc, options) {
     scrollY: 0,
     devicePixelRatio: 1,
     isSecureContext: true,
-    CSS: { escape: (value) => String(value).replace(/[^\w-]/g, '\\$&') },
+    // Opsi noCssEscape menguji jalur fallback escId() di content.js.
+    CSS: opts.noCssEscape ? undefined : { escape: cssEscape },
+    // Opsi matchMedia / cssSupports meniru evaluasi kondisi @media dan
+    // @supports; tanpa keduanya kondisi dianggap tidak dapat dievaluasi.
+    matchMedia: opts.matchMedia,
     getComputedStyle(el) {
       if (!el || el.nodeType !== 1) return Object.assign({}, BASE_STYLE);
-      return Object.assign({}, BASE_STYLE, el.computed || {});
+      const own = el.computed || {};
+      const style = Object.assign({}, BASE_STYLE, own);
+      // Custom property pada computed style (nilai efektif menurut kaskade).
+      if (!opts.noComputedCustomProps) {
+        style.getPropertyValue = (name) =>
+          Object.prototype.hasOwnProperty.call(own, name) ? String(own[name]) : '';
+      }
+      return style;
     },
     setTimeout(fn, ms, ...args) {
       const id = setTimeout(() => {
@@ -821,8 +1124,12 @@ function loadContent(options) {
 function loadColorPanel(options) {
   const opts = options || {};
   const doc = new StubDocument({ genericQueries: true });
-  const { win, imageResources } = createWindow(doc);
+  const { win, imageResources } = createWindow(doc, opts);
   if (opts.chrome) win.chrome = opts.chrome;
+  if (opts.cssSupports) {
+    win.CSS = Object.assign({}, win.CSS, { supports: opts.cssSupports });
+  }
+  if (opts.noCssSupports) win.CSS = undefined;
   win.__IC_TEST__ = true;
   const sandbox = vm.createContext(win);
   runScript(sandbox, 'color-data.js');
@@ -838,6 +1145,8 @@ function loadColorPanel(options) {
 
 function makeClock(start) {
   let now = start;
+  let timerSeq = 0;
+  const timers = new Map();
   class FakeDate extends Date {
     static now() {
       return now;
@@ -845,11 +1154,33 @@ function makeClock(start) {
   }
   return {
     Date: FakeDate,
+    // Timer virtual: hanya berjalan saat penguji memajukan jam.
+    setTimeout(fn, ms, ...args) {
+      const id = ++timerSeq;
+      timers.set(id, { at: now + (Number(ms) || 0), id, fn, args });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
     advance(ms) {
       now += ms;
+      for (;;) {
+        let next = null;
+        for (const timer of timers.values()) {
+          if (timer.at > now) continue;
+          if (!next || timer.at < next.at || (timer.at === next.at && timer.id < next.id)) next = timer;
+        }
+        if (!next) break;
+        timers.delete(next.id);
+        next.fn(...next.args);
+      }
     },
     now() {
       return now;
+    },
+    pendingTimers() {
+      return timers.size;
     }
   };
 }
@@ -858,15 +1189,48 @@ function makeClock(start) {
 function loadBackground(options) {
   const opts = options || {};
   const clock = makeClock(opts.start || 1000000);
-  const calls = { sendMessage: [], capture: [], badge: [], tabsGet: [], injected: [] };
+  const calls = { sendMessage: [], capture: [], badge: [], tabsGet: [], windowsGet: [], injected: [] };
   const listeners = {};
-  const state = { active: opts.active !== false, getRejects: false, captureResult: 'data:image/png;base64,AAAA' };
+  const state = {
+    active: opts.active !== false,
+    getRejects: false,
+    captureResult: 'data:image/png;base64,AAAA',
+    // Jendela tab: difokuskan dan ada secara bawaan.
+    focused: opts.focused !== false,
+    windowRejects: false,
+    windowId: 1,
+    // URL tab yang dilaporkan tabs.get (undefined = tidak diketahui).
+    tabUrl: undefined,
+    // Urutan hasil tabs.get; entri Error berarti tab sudah tidak ada.
+    tabsSequence: [],
+    // Dipanggil saat tangkapan berjalan (mis. tab berganti di tengah proses).
+    onCapture: null,
+    capturePending: false,
+    captureRejects: false,
+    badgeDelay: undefined,
+    // Status tiruan content.js / color-panel.js di tab.
+    contentInstalled: opts.contentInstalled !== false,
+    colorInstalled: opts.colorInstalled !== false,
+    inspectActive: false,
+    mode: 'lengkap',
+    panel: false,
+    colorOpen: false,
+    colorBusy: false
+  };
 
+  // Balasan content script mengikuti status saat ini, seperti content.js dan
+  // color-panel.js: IC_QUERY mengembalikan status aktual, IC_TOGGLE mengubahnya.
   function replyFor(msg) {
-    if (msg.type === 'IC_QUERY') return { active: false, mode: 'lengkap', panel: false };
-    if (msg.type === 'IC_TOGGLE') return { ok: true, active: false, mode: 'lengkap', panel: !!msg.open };
-    if (msg.type === 'IC_COLOR_QUERY') return { ok: true, open: false, busy: false };
-    if (msg.type === 'IC_COLOR_TOGGLE') return { ok: true, open: !!msg.open, busy: false };
+    if (msg.type === 'IC_QUERY') return { ok: true, active: state.inspectActive, mode: state.mode, panel: state.panel };
+    if (msg.type === 'IC_TOGGLE') {
+      state.panel = !!msg.open;
+      return { ok: true, active: state.inspectActive, mode: state.mode, panel: state.panel };
+    }
+    if (msg.type === 'IC_COLOR_QUERY') return { ok: true, open: state.colorOpen, busy: state.colorBusy };
+    if (msg.type === 'IC_COLOR_TOGGLE') {
+      state.colorOpen = typeof msg.open === 'boolean' ? msg.open : !state.colorOpen;
+      return { ok: true, open: state.colorOpen, busy: state.colorBusy };
+    }
     return null;
   }
 
@@ -894,19 +1258,39 @@ function loadBackground(options) {
     tabs: {
       sendMessage(tabId, msg) {
         calls.sendMessage.push(msg);
+        const color = typeof msg.type === 'string' && msg.type.indexOf('IC_COLOR_') === 0;
+        // Tanpa content script yang terpasang, pesan ditolak seperti di Chrome.
+        if (color ? !state.colorInstalled : !state.contentInstalled) {
+          return Promise.reject(new Error('Could not establish connection. Receiving end does not exist.'));
+        }
         return Promise.resolve(replyFor(msg));
       },
       get(tabId) {
         calls.tabsGet.push(tabId);
+        if (state.tabsSequence.length) {
+          const next = state.tabsSequence.shift();
+          if (next instanceof Error) return Promise.reject(next);
+          return Promise.resolve(Object.assign({ id: tabId }, next));
+        }
         if (state.getRejects) return Promise.reject(new Error('No tab with id'));
-        return Promise.resolve({ id: tabId, active: state.active });
+        return Promise.resolve({ id: tabId, active: state.active, windowId: state.windowId, url: state.tabUrl });
       },
       captureVisibleTab(windowId, captureOpts) {
         calls.capture.push({ windowId, options: captureOpts });
+        if (state.onCapture) state.onCapture();
+        if (state.capturePending) return new Promise(() => {});
+        if (state.captureRejects) return Promise.reject(new Error('Capture failed'));
         return Promise.resolve(state.captureResult);
       },
       onRemoved: { addListener(fn) { listeners.removed = fn; } },
       onUpdated: { addListener(fn) { listeners.updated = fn; } }
+    },
+    windows: {
+      get(windowId) {
+        calls.windowsGet.push(windowId);
+        if (state.windowRejects) return Promise.reject(new Error('No window with id'));
+        return Promise.resolve({ id: windowId, focused: state.focused });
+      }
     },
     commands: {
       onCommand: { addListener(fn) { listeners.command = fn; } }
@@ -914,6 +1298,8 @@ function loadBackground(options) {
     scripting: {
       executeScript(o) {
         calls.injected.push(o.files);
+        if (o.files.indexOf('content.js') >= 0) state.contentInstalled = true;
+        if (o.files.indexOf('color-panel.js') >= 0) state.colorInstalled = true;
         return Promise.resolve();
       },
       insertCSS() {
@@ -922,7 +1308,13 @@ function loadBackground(options) {
     }
   };
 
-  const sandbox = vm.createContext({ chrome, console, setTimeout, clearTimeout, Date: clock.Date });
+  const sandbox = vm.createContext({
+    chrome,
+    console,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    Date: clock.Date
+  });
   sandbox.globalThis = sandbox;
   sandbox.__IC_TEST__ = true;
   runScript(sandbox, 'background.js');

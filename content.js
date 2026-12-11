@@ -47,6 +47,51 @@
     'placeholder', 'value', 'for', 'target', 'rel', 'aria-label', 'data-testid'
   ];
 
+  // Atribut yang nilainya stabil dan sering menjadi pengenal unik elemen;
+  // dipakai sebagai kandidat selector sebelum jatuh ke struktur DOM.
+  var SELECTOR_ATTRS = ['data-testid', 'data-test', 'data-qa', 'data-cy', 'name', 'href', 'src'];
+  // Nilai atribut yang lebih panjang dari ini membuat selector terlalu panjang.
+  var MAX_SELECTOR_ATTR_VALUE = 120;
+  // Batas kedalaman rantai selector; di luar itu selector dinyatakan gagal.
+  var MAX_SELECTOR_DEPTH = 64;
+
+  // Nilai pengganti untuk atribut yang nilainya tidak boleh disalin.
+  var REDACTED = '(disensor)';
+
+  // Kata kunci nama atribut yang nilainya dianggap rahasia. Nama dipecah
+  // menjadi token (data-accessToken -> data, access, token) supaya 'token'
+  // cocok tanpa ikut mencocokkan kata lain seperti 'author'.
+  var SECRET_NAME_WORDS = {
+    password: 1, passwd: 1, pwd: 1, secret: 1, token: 1, apikey: 1,
+    credential: 1, credentials: 1, session: 1, sessionid: 1, csrf: 1, xsrf: 1,
+    auth: 1, authorization: 1, bearer: 1, jwt: 1, otp: 1, cvv: 1, cvc: 1,
+    csc: 1, ssn: 1, cardnumber: 1, privatekey: 1, pincode: 1, onetimecode: 1
+  };
+  // Bentuk majemuk yang tidak terpecah oleh tokenisasi (accesstoken, csrftoken).
+  // Diakhiri kata rahasia, jadi 'tokens' cocok tetapi 'tokenizer' tidak.
+  var SECRET_NAME_RE = /(?:password|passwd|secret|token|apikey|privatekey|cardnumber|sessionid|csrftoken|xsrftoken|pincode|onetimecode)s?$/;
+  var SECRET_NAME_PAIRS = {
+    'api key': 1, 'private key': 1, 'secret key': 1, 'access key': 1,
+    'client secret': 1, 'card number': 1, 'cc number': 1, 'pin code': 1,
+    'pin number': 1, 'one time': 1
+  };
+  // Nilai yang berbentuk kredensial dikenali walau nama atributnya biasa.
+  var SECRET_VALUE_RES = [
+    /eyJ[\w-]{4,}\.eyJ[\w-]{4,}\.[\w-]*/,                    // JWT
+    /(?:Bearer|Basic)\s+[\w-.~+/]{16,}=*/,                    // nilai header Authorization
+    /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+    /^(?:sk|pk|rk)_(?:live|test)_[\w]{10,}$/,                 // Stripe
+    /^gh[pousr]_[\w]{20,}$/,                                  // GitHub
+    /^github_pat_[\w]{20,}$/,
+    /^xox[baprs]-[\w-]{10,}$/,                                // Slack
+    /^AKIA[0-9A-Z]{16}$/,                                     // AWS access key id
+    /^AIza[\w-]{35}$/,                                        // Google API key
+    /^[A-Fa-f0-9]{32,}$/                                      // hex panjang (hash/kunci)
+  ];
+  // Atribut yang menjadi petunjuk konteks sebuah kolom.
+  var FIELD_HINT_ATTRS = ['name', 'id', 'autocomplete', 'aria-label', 'placeholder', 'data-testid'];
+  var FIELD_SECRET_RE = /(?:password|passwd|\bpwd\b|kata sandi|\bsandi\b|\btoken\b|\bsecret\b|\bapi key\b|\bprivate key\b|\bcredential|\bkredensial\b|\botp\b|\bone time\b|\bcvv\b|\bcvc\b|\bcsc\b|\bpin\b|\bcsrf\b|\bxsrf\b|\bnonce\b|\bcard number\b|\bnomor kartu\b|\bkartu kredit\b|\bcredit card\b|\bssn\b|\bsession id\b)/;
+
   var active = false;
   var mode = DEFAULT_MODE;
   var hovered = null;
@@ -287,9 +332,63 @@
     return !!(node && node.closest && node.closest(UI_SELECTOR));
   }
 
+  function hasOwn(map, key) {
+    return Object.prototype.hasOwnProperty.call(map, key);
+  }
+
+  // Escape identifier CSS (ID dan class) sesuai algoritma CSSOM. Browser
+  // menyediakan CSS.escape; fallback di bawah hanya dipakai bila tidak ada.
+  function cssEscapeFallback(value) {
+    var string = String(value);
+    var length = string.length;
+    var result = '';
+    var firstCodeUnit = string.charCodeAt(0);
+    for (var i = 0; i < length; i++) {
+      var codeUnit = string.charCodeAt(i);
+      if (codeUnit === 0x0000) {
+        result += '\uFFFD';
+        continue;
+      }
+      if (
+        (codeUnit >= 0x0001 && codeUnit <= 0x001f) ||
+        codeUnit === 0x007f ||
+        (i === 0 && codeUnit >= 0x0030 && codeUnit <= 0x0039) ||
+        (i === 1 && codeUnit >= 0x0030 && codeUnit <= 0x0039 && firstCodeUnit === 0x002d)
+      ) {
+        result += '\\' + codeUnit.toString(16) + ' ';
+        continue;
+      }
+      if (
+        codeUnit >= 0x0080 ||
+        codeUnit === 0x002d ||
+        codeUnit === 0x005f ||
+        (codeUnit >= 0x0030 && codeUnit <= 0x0039) ||
+        (codeUnit >= 0x0041 && codeUnit <= 0x005a) ||
+        (codeUnit >= 0x0061 && codeUnit <= 0x007a)
+      ) {
+        result += string.charAt(i);
+        continue;
+      }
+      result += '\\' + string.charAt(i);
+    }
+    return result;
+  }
+
   function escId(value) {
     if (typeof CSS !== 'undefined' && CSS.escape) return CSS.escape(value);
-    return String(value).replace(/[^\w-]/g, '\\$&');
+    return cssEscapeFallback(value);
+  }
+
+  // Escape nilai string CSS untuk selector atribut: kutip, backslash, dan
+  // karakter kontrol.
+  function cssString(value) {
+    var text = String(value).replace(/[\\"]/g, '\\$&');
+    var out = '';
+    for (var i = 0; i < text.length; i++) {
+      var code = text.charCodeAt(i);
+      out += code < 0x20 || code === 0x7f ? '\\' + code.toString(16) + ' ' : text.charAt(i);
+    }
+    return '"' + out + '"';
   }
 
   // Nama tag untuk selector CSS, XPath, dan label. localName mempertahankan
@@ -306,19 +405,20 @@
     var out = [];
     for (var i = 0; i < el.classList.length && out.length < (max || 3); i++) {
       var c = el.classList[i];
-      if (c && /^[A-Za-z0-9_-]+$/.test(c)) out.push(c);
+      if (c && /^[A-Za-z0-9_-]+$/.test(c) && !isSensitiveIdentifier(c)) out.push(c);
     }
     return out;
   }
 
   function tagLabel(el) {
     var tag = localTag(el);
+    var id = el.id && !isSensitiveIdentifier(el.id) ? el.id : '';
     var label = tag;
-    if (el.id) label += '#' + el.id;
+    if (id) label += '#' + id;
     var classes = cssClassList(el, 3);
     if (classes.length) label += '.' + classes.join('.');
     if (label.length > 64) {
-      label = tag + (el.id ? '#' + el.id : '');
+      label = tag + (id ? '#' + id : '');
       if (classes.length) label += '.' + classes[0] + '...';
     }
     return label;
@@ -341,8 +441,166 @@
     return out;
   }
 
+  /* ====================================================== atribut sensitif */
+
+  function nameTokens(name) {
+    return String(name)
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean);
+  }
+
+  // Nama atribut menyimpan rahasia (data-token, data-api-key, csrf-token, ...).
+  function isSecretName(name) {
+    var tokens = nameTokens(name);
+    for (var i = 0; i < tokens.length; i++) {
+      if (hasOwn(SECRET_NAME_WORDS, tokens[i]) || SECRET_NAME_RE.test(tokens[i])) return true;
+      if (i > 0 && hasOwn(SECRET_NAME_PAIRS, tokens[i - 1] + ' ' + tokens[i])) return true;
+    }
+    return false;
+  }
+
+  // Nilai berbentuk kredensial: JWT, header Authorization, kunci API, hash.
+  function looksSecret(value) {
+    var v = String(value).trim();
+    if (v.length < 16) return false;
+    for (var i = 0; i < SECRET_VALUE_RES.length; i++) {
+      if (SECRET_VALUE_RES[i].test(v)) return true;
+    }
+    // Token base64url panjang: harus memuat huruf besar, huruf kecil, dan angka.
+    return v.length >= 40 && /^[\w\-+/=]+$/.test(v) && /\d/.test(v) && /[a-z]/.test(v) && /[A-Z]/.test(v);
+  }
+
+  // Nama parameter URL yang nilainya tidak boleh disalin.
+  function isSecretParam(name) {
+    var tokens = nameTokens(name);
+    for (var i = 0; i < tokens.length; i++) {
+      if (tokens[i] === 'signature' || tokens[i] === 'sig') return true;
+    }
+    return isSecretName(name);
+  }
+
+  // Sensor parameter URL bernama rahasia (query dan fragment) serta kata
+  // sandi pada userinfo URL. URL tanpa parameter rahasia tidak berubah.
+  function scrubUrl(value) {
+    return String(value)
+      .replace(/([?&#][^?&#=\s]*=)([^&#\s]*)/g, function (match, head, raw) {
+        var decoded = raw;
+        try {
+          decoded = decodeURIComponent(raw);
+        } catch (err) {
+          // Nilai tidak valid sebagai URI: periksa apa adanya.
+        }
+        return isSecretParam(head.slice(1, -1)) || looksSecret(decoded) ? head + REDACTED : match;
+      })
+      .replace(/(\/\/[^/?#\s]*:)([^@/?#\s]+)(@)/g, '$1' + REDACTED + '$3');
+  }
+
+  function normalizeHint(text) {
+    return String(text)
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+  }
+
+  // Kolom yang nilainya tidak boleh disalin: input password, kolom dengan
+  // autocomplete kredensial, atau kolom yang diberi nama/label sebagai
+  // password, token, OTP, PIN, CVV, atau nomor kartu.
+  function isSecretField(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (localTag(el) === 'input' && String(el.getAttribute('type') || '').trim().toLowerCase() === 'password') return true;
+    var auto = normalizeHint(el.getAttribute('autocomplete') || '');
+    if (/(?:^| )(?:current password|new password|one time code|cc number|cc csc|cc exp|cc exp month|cc exp year)(?: |$)/.test(auto)) return true;
+    var parts = [];
+    for (var i = 0; i < FIELD_HINT_ATTRS.length; i++) {
+      var hint = el.getAttribute(FIELD_HINT_ATTRS[i]);
+      if (hint) parts.push(hint);
+    }
+    var attrs = el.attributes;
+    for (var j = 0; attrs && j < attrs.length; j++) {
+      if (attrs[j].name.indexOf('data-') === 0) parts.push(attrs[j].name);
+    }
+    return FIELD_SECRET_RE.test(normalizeHint(parts.join(' ')));
+  }
+
+  // Atribut pembawa nilai untuk kolom yang mungkin menyimpan kredensial.
+  function isValueAttr(el, name) {
+    var tag = localTag(el);
+    if (name === 'value') return tag === 'input' || tag === 'textarea' || tag === 'param';
+    if (name === 'content') return tag === 'meta';
+    return false;
+  }
+
+  /**
+   * Identitas (id atau class) yang bentuknya menyerupai kredensial, mis.
+   * token GitHub atau JWT yang tertanam di nama class. Nama yang hanya
+   * berbunyi seperti kredensial ("token", "session") adalah label biasa dan
+   * tetap utuh agar selector dan HTML yang disalin tidak kehilangan konteks.
+   */
+  function isSensitiveIdentifier(value) {
+    return looksSecret(value);
+  }
+
+  // Class disensor satu per satu; spasi berlebih dinormalkan.
+  function redactClassValue(value) {
+    return String(value === null || value === undefined ? '' : value).split(/\s+/).map(function (part) {
+      return isSensitiveIdentifier(part) ? REDACTED : part;
+    }).join(' ');
+  }
+
+  /**
+   * Nilai atribut yang aman untuk disalin. Atribut bernama rahasia, nilai
+   * kolom kredensial, dan nilai berbentuk token disensor; parameter URL
+   * bernama rahasia disensor di dalam URL. Atribut lain tidak berubah.
+   */
+  function safeAttrValue(el, name, raw) {
+    var value = raw === null || raw === undefined ? '' : String(raw);
+    var lower = String(name).toLowerCase();
+    if (isSecretName(lower)) return REDACTED;
+    if (lower === 'id' && isSensitiveIdentifier(value)) return REDACTED;
+    if (lower === 'class') value = redactClassValue(value);
+    if (isValueAttr(el, lower) && isSecretField(el)) return REDACTED;
+    // Nilai berbentuk kredensial disensor di atribut mana pun, termasuk
+    // token yang tertanam pada path href atau src.
+    if (looksSecret(value)) return REDACTED;
+    return scrubUrl(value);
+  }
+
+  // Elemen yang teks di dalamnya adalah nilai kolom: textarea dan
+  // contenteditable. Bila kolomnya kredensial, teks itu ikut disensor di
+  // keluaran HTML.
+  function isSecretTextHolder(el) {
+    if (localTag(el) === 'textarea') return isSecretField(el);
+    var mode = el.getAttribute('contenteditable');
+    if (mode === null || String(mode).trim().toLowerCase() === 'false') return false;
+    return isSecretField(el);
+  }
+
+  // Terapkan kebijakan atribut pada seluruh subtree salinan sebelum
+  // diserialisasi, sehingga nilai sensitif di elemen bersarang ikut disensor.
+  function sanitizeTree(root) {
+    if (!root || root.nodeType !== 1) return;
+    var stack = [root];
+    while (stack.length) {
+      var node = stack.pop();
+      var attrs = node.attributes;
+      for (var i = 0; attrs && i < attrs.length; i++) {
+        var name = attrs[i].name;
+        var safe = safeAttrValue(node, name, attrs[i].value);
+        if (safe !== attrs[i].value) node.setAttribute(name, safe);
+      }
+      if (isSecretTextHolder(node)) node.textContent = REDACTED;
+      var children = node.children;
+      for (var c = 0; children && c < children.length; c++) stack.push(children[c]);
+    }
+  }
+
   /* ========================================================= CSS selector */
 
+  // Setiap kandidat selector diuji dengan document.querySelectorAll(): hanya
+  // diterima bila cocok tepat satu elemen dan elemen itu adalah targetnya.
   function isUnique(path, el) {
     try {
       var list = document.querySelectorAll(path);
@@ -352,58 +610,161 @@
     }
   }
 
+  function firstUnique(candidates, el) {
+    for (var i = 0; i < candidates.length; i++) {
+      if (isUnique(candidates[i], el)) return candidates[i];
+    }
+    return null;
+  }
+
+  // Class untuk segmen selector: class berlabel aman didahulukan agar hasil
+  // tetap mudah dibaca; class dengan karakter khusus tetap ikut (di-escape).
+  function selectorClasses(el, max) {
+    if (!el || !el.classList) return [];
+    var safe = [];
+    var special = [];
+    for (var i = 0; i < el.classList.length; i++) {
+      var c = el.classList[i];
+      if (!c || isSensitiveIdentifier(c)) continue;
+      if (/^[A-Za-z0-9_-]+$/.test(c)) safe.push(c);
+      else special.push(c);
+    }
+    return safe.concat(special).slice(0, max || 3);
+  }
+
+  // Segmen satu elemen untuk rantai: tag + class (maks 3) + :nth-of-type
+  // bila ada saudara dengan tag yang sama.
   function segmentFor(el) {
     var seg = localTag(el);
-    if (el.id) return '#' + escId(el.id);
-    var classes = cssClassList(el, 3);
+    if (el.id && !isSensitiveIdentifier(el.id)) return '#' + escId(el.id);
+    var classes = selectorClasses(el, 3);
     if (classes.length) seg += '.' + classes.map(escId).join('.');
     var sibs = sameTagSiblings(el);
     if (sibs.length > 1) seg += ':nth-of-type(' + (sibs.indexOf(el) + 1) + ')';
     return seg;
   }
 
-  function fullChain(el) {
+  // Class yang hanya dipakai satu elemen di dokumen adalah identitas yang
+  // kuat, jadi boleh menjadi selector tunggal.
+  function classIsUnique(cls, el) {
+    try {
+      if (typeof document.getElementsByClassName === 'function') {
+        var list = document.getElementsByClassName(cls);
+        return list.length === 1 && list[0] === el;
+      }
+    } catch (err) {
+      // Jatuh ke querySelectorAll di bawah.
+    }
+    return isUnique('.' + escId(cls), el);
+  }
+
+  // Jalur struktural terakhir: setiap tingkat memakai :nth-child sehingga
+  // selalu menunjuk tepat satu elemen selama elemen terpasang di dokumen.
+  function structuralPath(el) {
     var parts = [];
     var node = el;
     var depth = 0;
-    while (node && depth < 14) {
-      if (node.id) {
-        parts.unshift('#' + escId(node.id));
+    while (node && node.nodeType === 1) {
+      if (depth >= MAX_SELECTOR_DEPTH) return null;
+      var parent = node.parentElement;
+      if (!parent) {
+        parts.unshift(localTag(node));
         break;
       }
-      var seg = localTag(node);
-      var classes = cssClassList(node, 3);
-      if (classes.length) seg += '.' + classes.map(escId).join('.');
-      var sibs = sameTagSiblings(node);
-      if (sibs.length > 1) seg += ':nth-of-type(' + (sibs.indexOf(node) + 1) + ')';
-      parts.unshift(seg);
-      node = node.parentElement;
+      parts.unshift(localTag(node) + ':nth-child(' + (Array.prototype.indexOf.call(parent.children, node) + 1) + ')');
+      node = parent;
       depth++;
-      if (node && node.tagName === 'HTML') break;
     }
-    if (!parts.length) parts.push('html');
-    return parts.join(' > ');
+    return parts.length ? parts.join(' > ') : null;
   }
 
+  // Nilai atribut untuk kandidat selector; null bila tidak boleh dipakai.
+  function selectorAttrValue(el, name) {
+    var raw = el.getAttribute(name);
+    if (raw === null) return null;
+    // Nilai yang disensor tidak boleh bocor lewat selector.
+    return safeAttrValue(el, name, raw) === raw ? raw : null;
+  }
+
+  /**
+   * Selector CSS unik untuk elemen, atau null bila tidak ada selector yang
+   * terbukti menunjuk tepat elemen itu. Kandidat diuji berurutan dari yang
+   * paling stabil dan paling pendek:
+   *   1. ID, 2. atribut pengenal stabil, 3. class yang unik di dokumen,
+   *   4. rantai berpenanda (satu leluhur per langkah, berhenti pada ber-id),
+   *   5. jalur struktural absolut (:nth-child di setiap tingkat).
+   * Class umum tidak pernah menjadi satu-satunya identitas: selain class
+   * unik di dokumen, selector selalu diperkuat tag, posisi, atau leluhur.
+   */
   function buildSelector(el) {
-    var simple = segmentFor(el);
+    if (!el || el.nodeType !== 1) return null;
+    var tag = localTag(el);
+    var direct = [];
+    var i;
+
+    if (el.id && !isSensitiveIdentifier(el.id)) {
+      direct.push('#' + escId(el.id));
+      if (tag) direct.push(tag + '#' + escId(el.id));
+    }
+
+    for (i = 0; i < SELECTOR_ATTRS.length; i++) {
+      var attr = SELECTOR_ATTRS[i];
+      if (!el.hasAttribute(attr)) continue;
+      var value = selectorAttrValue(el, attr);
+      if (value === null || value === '' || value.length > MAX_SELECTOR_ATTR_VALUE) continue;
+      direct.push('[' + attr + '=' + cssString(value) + ']');
+      if (tag) direct.push(tag + '[' + attr + '=' + cssString(value) + ']');
+    }
+
+    var found = firstUnique(direct, el);
+    if (found) return found;
+
+    var classes = el.classList;
+    for (i = 0; classes && i < classes.length; i++) {
+      if (classes[i] && !isSensitiveIdentifier(classes[i]) && classIsUnique(classes[i], el)) {
+        var cls = '.' + escId(classes[i]);
+        return isUnique(cls, el) ? cls : null;
+      }
+    }
+
+    var chain = [];
+    var tail = segmentFor(el);
     var node = el.parentElement;
     var depth = 0;
-    while (node && depth < 12 && node.tagName !== 'HTML') {
-      simple = segmentFor(node) + ' > ' + simple;
+    while (node && node !== document.documentElement && depth < MAX_SELECTOR_DEPTH) {
+      tail = segmentFor(node) + ' > ' + tail;
+      chain.push(tail);
       if (node.id) break;
       node = node.parentElement;
       depth++;
     }
-    if (isUnique(simple, el)) return simple;
+    found = firstUnique(chain, el);
+    if (found) return found;
 
-    var chained = fullChain(el);
-    if (isUnique(chained, el)) return chained;
+    var structural = structuralPath(el);
+    return structural && isUnique(structural, el) ? structural : null;
+  }
 
-    var bodyFirst = 'body > ' + chained.replace(/^body\s*>\s*/, '');
-    if (isUnique(bodyFirst, el)) return bodyFirst;
-
-    return simple;
+  // Alasan buildSelector() gagal, untuk ditampilkan di laporan.
+  /*
+   * Batas lintas-dokumen (hasil audit kompatibilitas DOM):
+   * - Shadow DOM terbuka: event dari dalam shadow root di-retarget ke host,
+   *   sehingga mode salin dan Detektor Warna menyasar host, bukan elemen di
+   *   dalamnya. Selector elemen di dalam shadow root juga tidak dapat
+   *   diverifikasi dengan document.querySelectorAll(), jadi buildSelector()
+   *   mengembalikan null dengan alasan eksplisit.
+   * - Shadow DOM tertutup: host.shadowRoot bernilai null; isinya tidak dapat
+   *   diakses dan tidak didukung.
+   * - iframe: content script hanya dipasang di frame utama (all_frames false),
+   *   sehingga elemen di dalam iframe tidak dapat diinspeksi; yang disalin
+   *   adalah elemen <iframe>-nya.
+   */
+  function selectorFailure(el) {
+    if (!el || el.nodeType !== 1) return 'elemen tidak valid';
+    if (el.isConnected === false) return 'elemen tidak terpasang di dokumen';
+    var root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+    if (root && root.nodeType === 11) return 'elemen berada di dalam shadow root';
+    return 'tidak ada selector yang terbukti unik';
   }
 
   /* ================================================================ XPath */
@@ -414,7 +775,7 @@
   }
 
   function hasSimpleId(el) {
-    return !!(el.id && /^[A-Za-z_][\w.-]*$/.test(el.id));
+    return !!(el.id && !isSensitiveIdentifier(el.id) && /^[A-Za-z_][\w.-]*$/.test(el.id));
   }
 
   /**
@@ -451,13 +812,14 @@
 
   function attributeBlock(el) {
     var lines = [];
-    var seen = {};
+    var seen = Object.create(null);
     var i;
     for (i = 0; i < ATTR_PRIORITY.length; i++) {
       var name = ATTR_PRIORITY[i];
       if (!el.hasAttribute(name)) continue;
       seen[name] = true;
-      var raw = shortUrl((el.getAttribute(name) || '').replace(/\s+/g, ' ').trim());
+      var safe = safeAttrValue(el, name, el.getAttribute(name));
+      var raw = shortUrl(safe.replace(/\s+/g, ' ').trim());
       if (raw.length > 140) raw = raw.slice(0, 140) + '...';
       lines.push('  ' + pad(name) + ' : ' + (raw === '' ? '(kosong)' : raw));
     }
@@ -468,7 +830,7 @@
       if (attr.name.indexOf('data-') !== 0 || seen[attr.name]) continue;
       seen[attr.name] = true;
       dataCount++;
-      var val = String(attr.value).replace(/\s+/g, ' ');
+      var val = shortUrl(safeAttrValue(el, attr.name, attr.value).replace(/\s+/g, ' '));
       if (val.length > 140) val = val.slice(0, 140) + '...';
       lines.push('  ' + pad(attr.name) + ' : ' + val);
     }
@@ -498,9 +860,14 @@
   function outerHtml(el) {
     var raw;
     try {
-      raw = el.outerHTML || '';
+      // Salinan yang sudah disanitasi: nilai sensitif di subtree (termasuk
+      // elemen bersarang) tidak pernah ikut diserialisasi.
+      var copy = el.cloneNode(true);
+      sanitizeTree(copy);
+      raw = copy.outerHTML || '';
     } catch (err) {
-      // Elemen di dokumen lain / sudah dilepas: perlakukan sebagai kosong.
+      // Gagal membuat salinan aman (elemen di dokumen lain / sudah dilepas):
+      // jangan pernah keluarkan HTML mentah.
       raw = '';
     }
     var html = compactDataUri(raw);
@@ -602,11 +969,18 @@
   /* ================================================================ aset */
 
   function serializeSvg(svg) {
+    var copy;
     try {
-      return new XMLSerializer().serializeToString(svg);
+      copy = svg.cloneNode(true);
+      sanitizeTree(copy);
+    } catch (err) {
+      return '';
+    }
+    try {
+      return new XMLSerializer().serializeToString(copy);
     } catch (err) {
       try {
-        return svg.outerHTML;
+        return copy.outerHTML || '';
       } catch (e2) {
         return '';
       }
@@ -649,9 +1023,9 @@
 
     var media = [];
     if (tag === 'img') {
-      media.push(['img src', el.getAttribute('src') || '']);
-      media.push(['img currentSrc', el.currentSrc || '']);
-      if (el.getAttribute('srcset')) media.push(['img srcset', el.getAttribute('srcset')]);
+      media.push(['img src', scrubUrl(el.getAttribute('src') || '')]);
+      media.push(['img currentSrc', scrubUrl(el.currentSrc || '')]);
+      if (el.getAttribute('srcset')) media.push(['img srcset', scrubUrl(el.getAttribute('srcset'))]);
       var picture = el.closest ? el.closest('picture') : null;
       if (picture && picture.getAttribute('media')) {
         media.push(['picture media', picture.getAttribute('media')]);
@@ -659,20 +1033,20 @@
     } else if (tag === 'picture') {
       var inner = el.querySelector('img');
       if (inner) {
-        media.push(['picture img src', inner.getAttribute('src') || '']);
-        media.push(['picture img currentSrc', inner.currentSrc || '']);
+        media.push(['picture img src', scrubUrl(inner.getAttribute('src') || '')]);
+        media.push(['picture img currentSrc', scrubUrl(inner.currentSrc || '')]);
       }
     } else if (tag === 'video' || tag === 'audio' || tag === 'source') {
-      media.push([tag + ' src', el.getAttribute('src') || '']);
-      media.push([tag + ' currentSrc', el.currentSrc || '']);
-      if (el.getAttribute('poster')) media.push(['poster', el.getAttribute('poster')]);
-      if (el.getAttribute('srcset')) media.push([tag + ' srcset', el.getAttribute('srcset')]);
+      media.push([tag + ' src', scrubUrl(el.getAttribute('src') || '')]);
+      media.push([tag + ' currentSrc', scrubUrl(el.currentSrc || '')]);
+      if (el.getAttribute('poster')) media.push(['poster', scrubUrl(el.getAttribute('poster'))]);
+      if (el.getAttribute('srcset')) media.push([tag + ' srcset', scrubUrl(el.getAttribute('srcset'))]);
     }
 
     var bg = window.getComputedStyle(el).backgroundImage;
     var bgUrls = urlsIn(bg);
     for (var i = 0; i < bgUrls.length; i++) {
-      media.push(['background-image', bgUrls[i]]);
+      media.push(['background-image', scrubUrl(bgUrls[i])]);
     }
 
     if (media.length) {
@@ -784,7 +1158,11 @@
     push('grid-template-rows', s.gridTemplateRows);
 
     if (!wrapSelector) return rows.join('\n');
-    return buildSelector(el) + ' {\n' + rows.join('\n') + '\n}';
+    var selector = buildSelector(el);
+    // Tanpa selector yang terbukti unik, blok CSS tidak boleh memakai selector
+    // tebakan: deklarasi tetap disalin di bawah komentar.
+    if (!selector) return '/* ' + selectorFailure(el) + ' */\n' + rows.join('\n');
+    return selector + ' {\n' + rows.join('\n') + '\n}';
   }
 
   /* ==================================================== konversi Tailwind */
@@ -1245,7 +1623,7 @@
     // tailwindClasses() sudah memanggil getComputedStyle sendiri; panggilan
     // ganda di sini hanya memicu style recalculation tanpa dipakai.
     var utilities = tailwindClasses(el);
-    var own = (el.getAttribute('class') || '').replace(/\s+/g, ' ').trim();
+    var own = redactClassValue(el.getAttribute('class')).trim();
     var lines = [];
     lines.push('  ' + pad('class bawaan', 14) + ' : ' + (own || '(tanpa class)'));
     lines.push('  ' + pad('utility', 14) + ' : ' + utilities.join(' '));
@@ -1262,7 +1640,8 @@
     var rect = el.getBoundingClientRect();
     var lines = [];
     lines.push('  ' + pad('Tag') + ' : <' + tagLabel(el) + '>');
-    lines.push('  ' + pad('Selector') + ' : ' + buildSelector(el));
+    var selector = buildSelector(el);
+    lines.push('  ' + pad('Selector') + ' : ' + (selector || '(gagal: ' + selectorFailure(el) + ')'));
     lines.push('  ' + pad('XPath') + ' : ' + shortXPath(el));
     lines.push('  ' + pad('Atribut') + ' :');
     lines.push(attributeBlock(el));
@@ -2178,6 +2557,17 @@
       trackCount: trackCount,
       shortXPath: shortXPath,
       buildSelector: buildSelector,
+      selectorFailure: selectorFailure,
+      attributeBlock: attributeBlock,
+      outerHtml: outerHtml,
+      htmlBlock: htmlBlock,
+      assetBlock: assetBlock,
+      safeAttrValue: safeAttrValue,
+      isSecretName: isSecretName,
+      isSecretField: isSecretField,
+      looksSecret: looksSecret,
+      scrubUrl: scrubUrl,
+      sanitizeTree: sanitizeTree,
       localTag: localTag,
       isUiNode: isUiNode,
       colorClass: colorClass,

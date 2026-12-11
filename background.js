@@ -218,31 +218,99 @@ async function runColorToggle(tabId, forceOpen) {
   return { ok: true, open: state.open, busy: state.busy };
 }
 
+// Batas waktu total tangkapan. Lebih pendek dari batas waktu di
+// color-panel.js (10 detik) supaya content script selalu menerima balasan
+// sebelum ia menyerah.
+const CAPTURE_TIMEOUT_MS = 8000;
+
+function withTimeout(promise, ms, message) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    Promise.resolve(promise).then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (err) => { clearTimeout(timer); reject(err); }
+    );
+  });
+}
+
+// Status tab saat ini; sender.tab adalah snapshot saat pesan dikirim.
+async function readTab(tabId) {
+  try {
+    return await chrome.tabs.get(tabId);
+  } catch (err) {
+    throw new Error('Tab sudah tidak tersedia');
+  }
+}
+
+// Apakah jendela tab sedang difokuskan. null bila API tidak tersedia.
+async function readWindowFocused(windowId) {
+  if (!chrome.windows || typeof chrome.windows.get !== 'function') return null;
+  try {
+    const win = await chrome.windows.get(windowId);
+    return !!(win && win.focused);
+  } catch (err) {
+    throw new Error('Jendela tab sudah tidak tersedia');
+  }
+}
+
+// true hanya bila kedua URL diketahui dan berbeda.
+function urlChanged(before, after) {
+  return typeof before === 'string' && typeof after === 'string' &&
+    before !== '' && after !== '' && before !== after;
+}
+
+async function captureActiveTab(tab) {
+  // 1. Tab harus masih ada dan menjadi tab aktif di jendelanya.
+  const current = await readTab(tab.id);
+  if (!current.active) {
+    throw new Error('Tab ini tidak lagi aktif — ulangi pemilihan piksel');
+  }
+  if (typeof current.url === 'string' && current.url && !isReadableUrl(current.url)) {
+    throw new Error('Halaman ini tidak mendukung tangkapan piksel');
+  }
+  if (urlChanged(tab.url, current.url)) {
+    throw new Error('Halaman berubah sebelum tangkapan — ulangi pemilihan piksel');
+  }
+
+  // 2. Jendela diambil dari data tab terbaru, bukan snapshot. Tanpa windowId,
+  //    captureVisibleTab menangkap jendela yang sedang aktif — bisa jendela
+  //    lain — jadi tangkapan tanpa windowId yang jelas ditolak.
+  const windowId = typeof current.windowId === 'number' ? current.windowId : tab.windowId;
+  if (typeof windowId !== 'number') {
+    throw new Error('Jendela tab tidak diketahui');
+  }
+  const focused = await readWindowFocused(windowId);
+  if (focused === false) {
+    throw new Error('Jendela ini tidak lagi aktif — ulangi pemilihan piksel');
+  }
+
+  // 3. captureVisibleTab selalu menangkap tab yang sedang aktif di jendela itu.
+  const dataUrl = await chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
+  if (typeof dataUrl !== 'string' || dataUrl.indexOf('data:image/png') !== 0) {
+    throw new Error('Hasil tangkapan bukan PNG yang valid');
+  }
+
+  // 4. Periksa ulang: selama tangkapan berjalan tab bisa ditutup, berpindah
+  //    jendela, berganti halaman, atau digantikan tab lain. Hasil dari konteks
+  //    yang salah tidak boleh dikirim ke content script.
+  const after = await readTab(tab.id);
+  if (!after.active || after.windowId !== current.windowId || urlChanged(current.url, after.url)) {
+    throw new Error('Tab berubah selama tangkapan — ulangi pemilihan piksel');
+  }
+  return { ok: true, dataUrl: dataUrl };
+}
+
 // Tangkapan lossless PNG agar nilai piksel foto tidak bergeser oleh kompresi JPEG.
 async function captureColor(tab) {
   if (!tab || !isReadableUrl(tab.url)) {
     return { ok: false, error: 'Halaman ini tidak mendukung tangkapan piksel' };
   }
-  // captureVisibleTab selalu menangkap tab yang sedang aktif di jendela itu.
-  // Bila tab pengirim bukan tab aktif, hasil tangkapan berisi halaman lain dan
-  // akan dikirim ke content script ini — tolak. Status dibaca ulang tepat
-  // sebelum menangkap karena sender.tab adalah snapshot saat pesan dikirim.
-  let active = false;
   try {
-    const current = await chrome.tabs.get(tab.id);
-    active = !!current.active;
-  } catch (err) {
-    return { ok: false, error: 'Tab sudah tidak tersedia' };
-  }
-  if (!active) {
-    return { ok: false, error: 'Tab ini tidak lagi aktif — ulangi pemilihan piksel' };
-  }
-  try {
-    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
-    if (typeof dataUrl !== 'string' || dataUrl.indexOf('data:image/png') !== 0) {
-      return { ok: false, error: 'Hasil tangkapan bukan PNG yang valid' };
-    }
-    return { ok: true, dataUrl: dataUrl };
+    return await withTimeout(
+      captureActiveTab(tab),
+      CAPTURE_TIMEOUT_MS,
+      'Tangkapan melebihi batas waktu — ulangi pemilihan piksel'
+    );
   } catch (err) {
     const message = err && err.message ? err.message : String(err || 'Gagal menangkap piksel');
     return { ok: false, error: message };
