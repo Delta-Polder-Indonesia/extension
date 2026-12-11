@@ -62,7 +62,8 @@ async function queryColorState(tabId) {
 }
 
 // Prioritas badge: mode salin aktif > panel utama terbuka > Detektor Warna
-// (sedang memilih / terbuka) > kosong.
+// (sedang memilih / terbuka) > kosong. `null` berarti "diketahui kosong",
+// `undefined` berarti "tanyakan ke tab".
 async function paintBadge(tabId, current, colorCurrent) {
   const inspect = current === undefined ? await queryState(tabId) : current;
   if (inspect && inspect.active) {
@@ -109,6 +110,26 @@ async function ensureColorPanel(tabId) {
   return current;
 }
 
+// Antrean badge per tab. Dua pembaruan yang tumpang tindih (mis. laporan
+// status dari content script dan hasil toggle dari service worker) tidak
+// boleh saling menimpa: panggilan terakhir yang menang, sesuai urutan
+// permintaan. Entri antrean dihapus saat rantai selesai atau tab ditutup.
+const badgeChain = new Map();
+
+function queueBadge(tabId, current, colorCurrent) {
+  const previous = badgeChain.get(tabId) || Promise.resolve();
+  const next = previous.then(
+    () => paintBadge(tabId, current, colorCurrent),
+    () => paintBadge(tabId, current, colorCurrent)
+  );
+  badgeChain.set(tabId, next);
+  next.then(
+    () => { if (badgeChain.get(tabId) === next) badgeChain.delete(tabId); },
+    () => { if (badgeChain.get(tabId) === next) badgeChain.delete(tabId); }
+  );
+  return next;
+}
+
 /**
  * Buka/tutup panel utama (kartu INSPEKSI TOOLS) di tab. Mode salin baru
  * menyala saat tombol "Mulai periksa" di dalam panel diklik.
@@ -138,7 +159,7 @@ async function runToggle(tabId) {
   // 1. Tanya status aktual lebih dulu (bukan menebak dari cache yang bisa basi).
   let current = await ensureContent(tabId);
   if (!current) {
-    await setBadge(tabId, BADGE_OFF, '#00000000');
+    await queueBadge(tabId, null, null);
     return;
   }
 
@@ -146,11 +167,11 @@ async function runToggle(tabId) {
   const next = !current.panel;
   const reply = await ask(tabId, { type: 'IC_TOGGLE', open: next });
   if (!reply) {
-    await setBadge(tabId, BADGE_OFF, '#00000000');
+    await queueBadge(tabId, null, null);
     return;
   }
 
-  await paintBadge(tabId, { active: !!reply.active, mode: reply.mode, panel: !!reply.panel });
+  await queueBadge(tabId, { active: !!reply.active, mode: reply.mode, panel: !!reply.panel });
 }
 
 /**
@@ -181,19 +202,19 @@ async function runColorToggle(tabId, forceOpen) {
   await ensureContent(tabId);
   const current = await ensureColorPanel(tabId);
   if (!current) {
-    await paintBadge(tabId, undefined, null);
+    await queueBadge(tabId, undefined, null);
     return { ok: false, open: false };
   }
 
   const next = typeof forceOpen === 'boolean' ? forceOpen : !current.open;
   const reply = await ask(tabId, { type: 'IC_COLOR_TOGGLE', open: next });
   if (!reply) {
-    await paintBadge(tabId, undefined, null);
+    await queueBadge(tabId, undefined, null);
     return { ok: false, open: false };
   }
 
   const state = { open: !!reply.open, busy: !!reply.busy };
-  await paintBadge(tabId, undefined, state);
+  await queueBadge(tabId, undefined, state);
   return { ok: true, open: state.open, busy: state.busy };
 }
 
@@ -262,27 +283,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const tabUrl = (sender.tab && sender.tab.url) || sender.url;
 
   if (msg.type === 'IC_STATE') {
-    paintBadge(tabId, { active: !!msg.active, mode: msg.mode, panel: !!msg.panel });
+    queueBadge(tabId, { active: !!msg.active, mode: msg.mode, panel: !!msg.panel });
     return;
   }
 
   if (msg.type === 'IC_MODE') {
-    paintBadge(tabId, { active: !!msg.active, mode: msg.mode, panel: !!msg.panel });
+    queueBadge(tabId, { active: !!msg.active, mode: msg.mode, panel: !!msg.panel });
     return;
   }
 
   if (msg.type === 'IC_COLOR_STATE') {
-    paintBadge(tabId, undefined, { open: !!msg.open, busy: !!msg.busy });
+    queueBadge(tabId, undefined, { open: !!msg.open, busy: !!msg.busy });
     return;
   }
 
   if (msg.type === 'IC_COLOR_OPEN') {
-    toggleColor(tabId, tabUrl, true).then(sendResponse);
+    // Janji yang menolak tetap harus dijawab, supaya content script tidak
+    // menunggu balasan yang tidak pernah datang.
+    toggleColor(tabId, tabUrl, true).then(sendResponse, () => sendResponse({ ok: false, open: false }));
     return true; // kanal sendResponse dijaga tetap terbuka (asinkron).
   }
 
   if (msg.type === 'IC_COLOR_CAPTURE') {
-    captureColor(sender.tab).then(sendResponse);
+    captureColor(sender.tab).then(sendResponse, () => sendResponse({ ok: false, error: 'Tangkapan tab gagal' }));
     return true;
   }
 });
@@ -291,6 +314,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   inFlight.delete(tabId);
   colorInFlight.delete(tabId);
+  badgeChain.delete(tabId);
 });
 
 // Reset badge & kunci ketika tab pindah halaman.
@@ -298,7 +322,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading') {
     inFlight.delete(tabId);
     colorInFlight.delete(tabId);
-    setBadge(tabId, BADGE_OFF, '#00000000');
+    queueBadge(tabId, null, null);
   }
 });
 
@@ -310,6 +334,8 @@ if (globalThis.__IC_TEST__) {
     inFlight: inFlight,
     toggleColor: toggleColor,
     colorInFlight: colorInFlight,
-    captureColor: captureColor
+    captureColor: captureColor,
+    queueBadge: queueBadge,
+    badgeChain: badgeChain
   };
 }

@@ -674,6 +674,7 @@ function makeFakeImageClass(resources) {
       this._src = String(value);
       Promise.resolve().then(() => {
         const res = resources.get(this._src);
+        if (res && res.hang) return; // tidak pernah selesai: uji batas waktu / pembatalan
         if (res) {
           this.naturalWidth = res.width;
           this.naturalHeight = res.height;
@@ -696,6 +697,15 @@ function makeFakeImageClass(resources) {
 function createWindow(doc, options) {
   const opts = options || {};
   const imageResources = new Map();
+  // Frame animasi disimpan dalam antrean sinkron: uji memanggil
+  // window.flushFrames() untuk menjalankan frame yang tertunda, dan
+  // window.pendingFrames() untuk memastikan tidak ada frame tersisa.
+  const frames = new Map();
+  let frameSeq = 0;
+  // Timer aktif dilacak supaya uji bisa memastikan tidak ada timer yang
+  // masih berjalan setelah mode dihentikan.
+  const liveTimers = new Set();
+  const winListeners = Object.create(null);
   const win = {
     document: doc,
     navigator: { userAgent: 'node-test', clipboard: opts.clipboard || null },
@@ -716,16 +726,56 @@ function createWindow(doc, options) {
       if (!el || el.nodeType !== 1) return Object.assign({}, BASE_STYLE);
       return Object.assign({}, BASE_STYLE, el.computed || {});
     },
-    setTimeout,
-    clearTimeout,
+    setTimeout(fn, ms, ...args) {
+      const id = setTimeout(() => {
+        liveTimers.delete(id);
+        fn(...args);
+      }, ms);
+      liveTimers.add(id);
+      return id;
+    },
+    clearTimeout(id) {
+      liveTimers.delete(id);
+      clearTimeout(id);
+    },
     setInterval,
     clearInterval,
     requestAnimationFrame(fn) {
-      return setTimeout(() => fn(Date.now()), 0);
+      const id = ++frameSeq;
+      frames.set(id, fn);
+      return id;
     },
-    cancelAnimationFrame: clearTimeout,
-    addEventListener() {},
-    removeEventListener() {},
+    cancelAnimationFrame(id) {
+      frames.delete(id);
+    },
+    /** Jalankan frame yang tertunda sekarang juga (frame baru tetap tertunda). */
+    flushFrames() {
+      const pending = Array.from(frames.values());
+      frames.clear();
+      for (const fn of pending) fn(Date.now());
+      return pending.length;
+    },
+    pendingFrames() {
+      return frames.size;
+    },
+    pendingTimers() {
+      return liveTimers.size;
+    },
+    addEventListener(type, fn) {
+      (winListeners[type] || (winListeners[type] = [])).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners[type];
+      if (!list) return;
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+    },
+    /** Kirim event ke listener window (scroll / resize). */
+    dispatch(type, event) {
+      const list = (winListeners[type] || []).slice();
+      for (const fn of list) fn(event || { type: type });
+      return list.length;
+    },
     Image: makeFakeImageClass(imageResources),
     Blob,
     URL,
@@ -754,7 +804,7 @@ function runScript(sandbox, file) {
 function loadContent(options) {
   const opts = options || {};
   const doc = new StubDocument();
-  const { win } = createWindow(doc);
+  const { win } = createWindow(doc, opts);
   if (opts.chrome) win.chrome = opts.chrome;
   win.__IC_TEST__ = true;
   const sandbox = vm.createContext(win);
@@ -829,7 +879,7 @@ function loadBackground(options) {
     action: {
       setBadgeText(o) {
         calls.badge.push(['teks', o]);
-        return Promise.resolve();
+        return state.badgeDelay ? state.badgeDelay(o) : Promise.resolve();
       },
       setBadgeBackgroundColor(o) {
         calls.badge.push(['latar', o]);

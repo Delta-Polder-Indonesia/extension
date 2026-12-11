@@ -277,9 +277,10 @@ html.ic-color-picking [data-ic-color-host] {
   width: 445px !important;
   max-width: calc(100vw - 28px) !important;
   max-height: calc(100vh - 64px) !important;
-  overflow-y: auto !important;
-  scrollbar-width: thin !important;
-  scrollbar-color: #3a3a40 transparent !important;
+  /* Isi yang menggulir ada di badan kartu; kepala tetap terlihat sebagai
+     pegangan seret walau jendela pendek. */
+  overflow: hidden !important;
+  flex-direction: column !important;
   box-sizing: border-box !important;
   margin: 0 !important;
   padding: 0 !important;
@@ -303,10 +304,11 @@ html.ic-color-picking [data-ic-color-host] {
 }
 
 .ic-panel.is-visible {
-  display: block;
+  display: flex;
 }
 
 .ic-card-head {
+  flex: none !important;
   display: flex !important;
   align-items: center !important;
   justify-content: space-between !important;
@@ -315,6 +317,23 @@ html.ic-color-picking [data-ic-color-host] {
   padding: 16px 20px !important;
   background: #18181b !important;
   border-bottom: 1px solid #222225 !important;
+}
+
+/* Kepala kartu adalah pegangan seret: kursor "grab", dan sentuhan yang
+   dimulai di sini tidak menggulir halaman. */
+html .ic-card-head,
+html .ic-card-head *,
+html.ic-on .ic-card-head,
+html.ic-on .ic-card-head * {
+  cursor: grab !important;
+  touch-action: none !important;
+}
+
+html .ic-panel.is-dragging .ic-card-head,
+html .ic-panel.is-dragging .ic-card-head *,
+html.ic-on .ic-panel.is-dragging .ic-card-head,
+html.ic-on .ic-panel.is-dragging .ic-card-head * {
+  cursor: grabbing !important;
 }
 
 .ic-card-brand {
@@ -367,6 +386,12 @@ html.ic-color-picking [data-ic-color-host] {
 }
 
 .ic-card-body {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  overflow-y: auto !important;
+  scrollbar-width: thin !important;
+  scrollbar-color: #3a3a40 transparent !important;
+  box-sizing: border-box !important;
   margin: 0 !important;
   padding: 20px !important;
 }

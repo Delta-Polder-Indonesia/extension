@@ -143,3 +143,36 @@ test('laporan IC_STATE dan IC_MODE mengecat badge sesuai status', async () => {
   await flush();
   assert.deepEqual(texts(), ['IC']);
 });
+
+test('pembaruan badge yang tumpang tindih tidak saling menimpa', async () => {
+  const bg = loadBackground();
+  let release = null;
+  // 'FUL' (panggilan pertama) selesai paling akhir tanpa antrean.
+  bg.state.badgeDelay = (o) => (o.text === 'FUL' ? new Promise((resolve) => { release = resolve; }) : Promise.resolve());
+
+  const first = bg.hooks.queueBadge(7, { active: true, mode: 'lengkap', panel: false });
+  const second = bg.hooks.queueBadge(7, { active: false, mode: 'lengkap', panel: true });
+  await flush();
+  // Panggilan kedua menunggu panggilan pertama: belum ada teks 'IC'.
+  assert.deepEqual(bg.calls.badge.filter((c) => c[0] === 'teks').map((c) => c[1].text), ['FUL']);
+
+  release();
+  await Promise.all([first, second]);
+  const texts = bg.calls.badge.filter((c) => c[0] === 'teks').map((c) => c[1].text);
+  assert.deepEqual(texts, ['FUL', 'IC']);
+  // Antrean dibersihkan setelah selesai.
+  assert.equal(bg.hooks.badgeChain.size, 0);
+});
+
+test('antrean badge dilepas saat tab ditutup', async () => {
+  const bg = loadBackground();
+  let release = null;
+  bg.state.badgeDelay = () => new Promise((resolve) => { release = resolve; });
+  const pending = bg.hooks.queueBadge(7, { active: true, mode: 'lengkap', panel: false });
+  await flush();
+  assert.equal(bg.hooks.badgeChain.size, 1);
+  bg.listeners.removed(7);
+  assert.equal(bg.hooks.badgeChain.size, 0);
+  release();
+  await pending;
+});

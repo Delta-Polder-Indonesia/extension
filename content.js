@@ -3,6 +3,7 @@
  * Mode inspeksi klik-untuk-menyalin:
  *   1. Panel   -> kartu INSPEKSI TOOLS (ikon toolbar / Alt+Shift+I, atau badge):
  *                 format salinan, toggle "Bungkus dalam selector", Detektor Warna.
+ *                 Kepala kartu bisa diseret untuk memindahkan panel.
  *   2. Mulai   -> tombol "Mulai periksa" menyalakan mode inspeksi dan menutup
  *                 kartu otomatis.
  *   3. Hover   -> kotak sorotan + kartu ringkasan CSS elemen (Tata letak,
@@ -54,6 +55,20 @@
   var pinned = false;
   // "Bungkus dalam selector": blok CSS yang disalin diawali selector elemen.
   var wrapSelector = true;
+  // Posisi panel setelah diseret (null = masih di kanan atas bawaan CSS).
+  var panelPosition = null;
+  // Sesi seret yang sedang berjalan: { id, dx, dy, width, height }.
+  var drag = null;
+  // Token permintaan buka Detektor Warna; ditutup panel = balasan diabaikan.
+  var colorOpenToken = 0;
+  // Frame tertunda: hover digambar paling banyak sekali per frame, dan
+  // scroll/resize hanya menggeser sorotan (tidak membangun ulang kartu).
+  var paintRaf = 0;
+  var moveRaf = 0;
+  // Sorotan disembunyikan sementara karena kursor masuk ke panel; target
+  // terakhir tetap diingat supaya kartu bisa dimunculkan lagi tanpa
+  // menunggu kursor berpindah ke elemen lain.
+  var overlayHidden = false;
   // Posisi kursor terakhir (clientX/clientY) untuk menaruh kartu di dekat
   // kursor bila elemen yang disorot terlalu besar untuk diberi kartu di atas/bawah.
   var pointer = null;
@@ -128,6 +143,7 @@
   panel.setAttribute('aria-label', 'Panel Inspeksi Tools');
 
   var cardHead = child(panel, 'ic-card-head');
+  cardHead.setAttribute('title', 'Seret untuk memindahkan panel');
   var brand = child(cardHead, 'ic-card-brand');
   var logo = child(brand, 'ic-card-logo');
   logo.appendChild(svgIcon(20, { fill: '#e3e3e3' },
@@ -1365,14 +1381,20 @@
   }
 
   function copyText(text) {
+    // Balasan clipboard bisa datang setelah mode dihentikan: jangan tampilkan
+    // toast untuk salinan yang selesai saat mode sudah mati.
+    function done(ok) {
+      if (!active) return;
+      showToast(ok ? 'Tersalin ke clipboard' : 'Gagal menyalin ke clipboard');
+    }
     if (navigator.clipboard && window.isSecureContext) {
       navigator.clipboard.writeText(text).then(
-        function () { showToast('Tersalin ke clipboard'); },
-        function () { showToast(fallbackCopy(text) ? 'Tersalin ke clipboard' : 'Gagal menyalin ke clipboard'); }
+        function () { done(true); },
+        function () { done(fallbackCopy(text)); }
       );
       return;
     }
-    showToast(fallbackCopy(text) ? 'Tersalin ke clipboard' : 'Gagal menyalin ke clipboard');
+    done(fallbackCopy(text));
   }
 
   function showToast(text) {
@@ -1393,9 +1415,35 @@
     return !!(cp && typeof cp.isPicking === 'function' && cp.isPicking());
   }
 
+  function requestFrame(fn) {
+    return typeof window.requestAnimationFrame === 'function'
+      ? window.requestAnimationFrame(fn)
+      : window.setTimeout(fn, 16);
+  }
+
+  function cancelFrame(id) {
+    if (typeof window.cancelAnimationFrame === 'function') window.cancelAnimationFrame(id);
+    else window.clearTimeout(id);
+  }
+
+  function cancelPendingFrames() {
+    if (paintRaf) {
+      cancelFrame(paintRaf);
+      paintRaf = 0;
+    }
+    if (moveRaf) {
+      cancelFrame(moveRaf);
+      moveRaf = 0;
+    }
+  }
+
   function hideOverlay() {
     hovered = null;
     pinned = false;
+    overlayHidden = false;
+    // Tidak ada frame atau timer yang boleh berjalan setelah sorotan dilepas.
+    cancelPendingFrames();
+    window.clearTimeout(copiedTimer);
     box.classList.remove('is-visible', 'is-copied');
     tip.classList.remove('is-visible');
     syncTipFoot();
@@ -1600,15 +1648,7 @@
     tip.style.transform = 'translate(' + Math.round(left) + 'px,' + Math.round(top) + 'px)';
   }
 
-  function paint(el) {
-    if (!el || el.nodeType !== 1 || isUiNode(el)) {
-      hideOverlay();
-      return;
-    }
-
-    hovered = el;
-    var rect = el.getBoundingClientRect();
-
+  function placeBox(rect) {
     // Posisi: top/left 0 (content.css) + transform, agar tidak memicu layout.
     // Ukuran: inline style; content.css sengaja TIDAK mendeklarasikan
     // width/height pada .ic-box supaya nilai di bawah ini menang.
@@ -1617,6 +1657,23 @@
     box.style.width = Math.round(rect.width) + 'px';
     box.style.height = Math.round(rect.height) + 'px';
     box.classList.add('is-visible');
+  }
+
+  /** Gambar sorotan + kartu untuk elemen (langsung, membatalkan frame tertunda). */
+  function paint(el) {
+    if (paintRaf) {
+      cancelFrame(paintRaf);
+      paintRaf = 0;
+    }
+    if (!el || el.nodeType !== 1 || isUiNode(el)) {
+      hideOverlay();
+      return;
+    }
+
+    hovered = el;
+    overlayHidden = false;
+    var rect = el.getBoundingClientRect();
+    placeBox(rect);
 
     // Selama panel utama terbuka, cukup kotak sorotan; kartu hover
     // disembunyikan supaya tidak menumpuk di atas panel.
@@ -1627,6 +1684,46 @@
     renderTip(el, rect);
     tip.classList.add('is-visible');
     placeTip(rect);
+  }
+
+  /**
+   * Hover digambar paling banyak sekali per frame: target terakhir menang,
+   * sehingga menyapu kursor di atas banyak elemen tidak memicu satu render
+   * per event pointermove.
+   */
+  function schedulePaint() {
+    if (paintRaf) return;
+    paintRaf = requestFrame(function () {
+      paintRaf = 0;
+      if (!active || !hovered) return;
+      if (!hovered.isConnected || colorPicking()) {
+        hideOverlay();
+        return;
+      }
+      paint(hovered);
+    });
+  }
+
+  /** Scroll/resize: geser kotak dan kartu ke posisi baru tanpa render ulang. */
+  function repositionOverlay() {
+    // Sorotan yang sedang disembunyikan (kursor di atas panel) tidak perlu
+    // digeser, dan tidak boleh muncul lagi hanya karena halaman digulir.
+    if (!active || !hovered || overlayHidden) return;
+    if (!hovered.isConnected || colorPicking()) {
+      hideOverlay();
+      return;
+    }
+    var rect = hovered.getBoundingClientRect();
+    placeBox(rect);
+    if (tip.classList.contains('is-visible')) placeTip(rect);
+  }
+
+  function scheduleReposition() {
+    if (moveRaf) return;
+    moveRaf = requestFrame(function () {
+      moveRaf = 0;
+      repositionOverlay();
+    });
   }
 
   /* ============================================================= panel */
@@ -1671,12 +1768,15 @@
     panel.classList.add('is-visible');
     badge.setAttribute('aria-expanded', 'true');
     tip.classList.remove('is-visible');
+    reclampPanel();
     notifyState();
   }
 
   function closePanel() {
     if (!panelOpen) return;
     panelOpen = false;
+    endDrag();
+    colorOpenToken++;
     panel.classList.remove('is-visible');
     badge.setAttribute('aria-expanded', 'false');
     notifyState();
@@ -1691,6 +1791,92 @@
     // Panel yang baru ditutup saat mode menyala: tampilkan lagi kartu hover
     // untuk elemen yang terakhir disorot.
     if (active && hovered && hovered.isConnected && !colorPicking()) paint(hovered);
+  }
+
+  /* ------------------------------------------------- panel bisa diseret */
+
+  /** Jepit posisi agar seluruh panel tetap berada di dalam viewport. */
+  function clampPanelPosition(pos) {
+    var gap = 8;
+    var maxLeft = Math.max(gap, window.innerWidth - pos.width - gap);
+    var maxTop = Math.max(gap, window.innerHeight - pos.height - gap);
+    return {
+      left: Math.round(Math.min(Math.max(pos.left, gap), maxLeft)),
+      top: Math.round(Math.min(Math.max(pos.top, gap), maxTop)),
+      width: pos.width,
+      height: pos.height
+    };
+  }
+
+  function applyPanelPosition(pos) {
+    // content.css memasang top/right bawaan dengan !important, jadi posisi
+    // hasil seret ditulis sebagai inline style ber-!important.
+    panel.style.setProperty('left', pos.left + 'px', 'important');
+    panel.style.setProperty('top', pos.top + 'px', 'important');
+    panel.style.setProperty('right', 'auto', 'important');
+    panelPosition = { left: pos.left, top: pos.top };
+  }
+
+  /** Jaga panel tetap di dalam viewport setelah ukuran jendela berubah. */
+  function reclampPanel() {
+    if (!panelPosition || !panelOpen) return;
+    var rect = panel.getBoundingClientRect();
+    applyPanelPosition(clampPanelPosition({
+      left: panelPosition.left,
+      top: panelPosition.top,
+      width: rect.width,
+      height: rect.height
+    }));
+  }
+
+  // Seret dimulai dari kepala kartu. Pointer capture membuat pointermove tetap
+  // terkirim ke kepala kartu walau kursor sudah keluar dari panel.
+  function onHeadPointerDown(e) {
+    if (e.button !== undefined && e.button !== 0) return;
+    if (e.target && e.target.closest && e.target.closest('button, a, input, select, textarea')) return;
+    var rect = panel.getBoundingClientRect();
+    drag = {
+      id: e.pointerId,
+      dx: e.clientX - rect.left,
+      dy: e.clientY - rect.top,
+      width: rect.width,
+      height: rect.height
+    };
+    panel.classList.add('is-dragging');
+    if (cardHead.setPointerCapture && e.pointerId !== undefined) {
+      try {
+        cardHead.setPointerCapture(e.pointerId);
+      } catch (err) { /* pointer sudah dilepas */ }
+    }
+    e.preventDefault();
+  }
+
+  function onHeadPointerMove(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    applyPanelPosition(clampPanelPosition({
+      left: e.clientX - drag.dx,
+      top: e.clientY - drag.dy,
+      width: drag.width,
+      height: drag.height
+    }));
+  }
+
+  /** Akhiri sesi seret (juga dipanggil saat panel ditutup di tengah seret). */
+  function endDrag() {
+    if (!drag) return;
+    var id = drag.id;
+    drag = null;
+    panel.classList.remove('is-dragging');
+    if (cardHead.releasePointerCapture && id !== undefined) {
+      try {
+        cardHead.releasePointerCapture(id);
+      } catch (err) { /* sudah dilepas */ }
+    }
+  }
+
+  function onHeadPointerUp(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    endDrag();
   }
 
   /** P: sematkan kartu pada elemen yang sedang disorot (atau lepas sematan). */
@@ -1708,9 +1894,12 @@
       cp.open();
       return;
     }
+    var token = ++colorOpenToken;
     try {
       chrome.runtime.sendMessage({ type: 'IC_COLOR_OPEN' }, function (reply) {
         void chrome.runtime.lastError;
+        // Panel sudah ditutup saat balasan tiba: jangan munculkan toast.
+        if (token !== colorOpenToken) return;
         if (reply && reply.ok) return;
         showToast('Detektor Warna belum siap — coba Alt+Shift+C atau muat ulang tab');
       });
@@ -1768,6 +1957,8 @@
     active = true;
     hovered = null;
     pinned = false;
+    overlayHidden = false;
+    cancelPendingFrames();
     document.documentElement.classList.add('ic-on');
     box.classList.remove('is-copied');
     badge.classList.add('is-visible');
@@ -1786,6 +1977,7 @@
     badge.classList.remove('is-visible');
     toast.classList.remove('is-visible');
     window.clearTimeout(copiedTimer);
+    window.clearTimeout(toastTimer);
     syncPanelUI();
     notifyState();
   }
@@ -1810,15 +2002,21 @@
     }
     // Kartu yang disematkan tetap menunjuk elemennya walau kursor berpindah.
     if (pinned) return;
-    if (e.target === hovered) return;
+    if (e.target === hovered && !overlayHidden) return;
     if (isUiNode(e.target)) {
       // Jangan hapus target terakhir hanya karena kursor masuk ke panel.
+      if (paintRaf) {
+        cancelFrame(paintRaf);
+        paintRaf = 0;
+      }
       box.classList.remove('is-visible');
       tip.classList.remove('is-visible');
+      overlayHidden = true;
       return;
     }
     hovered = e.target;
-    paint(e.target);
+    overlayHidden = false;
+    schedulePaint();
   }
 
   function onClick(e) {
@@ -1918,11 +2116,17 @@
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!node.isContentEditable;
   }
 
+  // Scroll: cukup geser sorotan (panel fixed, jadi tidak perlu dijepit ulang).
+  // Tanpa sorotan aktif tidak ada frame yang dijadwalkan sama sekali.
   function onReposition() {
-    if (active && hovered) {
-      if (!hovered.isConnected || colorPicking()) hideOverlay();
-      else paint(hovered);
-    }
+    if (!active || !hovered || overlayHidden) return;
+    scheduleReposition();
+  }
+
+  // Resize: geser sorotan dan jepit ulang panel yang pernah diseret.
+  function onResize() {
+    if (active && hovered && !overlayHidden) scheduleReposition();
+    reclampPanel();
   }
 
   function onBadgeClick(e) {
@@ -1970,7 +2174,12 @@
   }, true);
   document.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('scroll', onReposition, true);
-  window.addEventListener('resize', onReposition, true);
+  window.addEventListener('resize', onResize);
+  cardHead.addEventListener('pointerdown', onHeadPointerDown);
+  cardHead.addEventListener('pointermove', onHeadPointerMove);
+  cardHead.addEventListener('pointerup', onHeadPointerUp);
+  cardHead.addEventListener('pointercancel', onHeadPointerUp);
+  cardHead.addEventListener('lostpointercapture', onHeadPointerUp);
   badge.addEventListener('click', onBadgeClick);
   badge.addEventListener('keydown', onBadgeKeyDown);
   modeList.addEventListener('keydown', onModeListKeyDown);
@@ -2026,6 +2235,7 @@
       togglePin: togglePin,
       isPanelOpen: function () { return panelOpen; },
       isPinned: function () { return pinned; },
+      getPanelPosition: function () { return panelPosition; },
       isActive: function () { return active; },
       openColorDetector: openColorDetector,
       colorPicking: colorPicking

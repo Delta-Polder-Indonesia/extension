@@ -570,3 +570,183 @@ test('memuat riwayat dan memeriksa HEX menyimpan tab aktif', async () => {
   await waitFor(() => saved.length >= 2);
   sameValue(saved.map((v) => v.icColorPrefs.tab), ['live', 'live']);
 });
+
+/* ------------------------------------------------- berhenti total (stop) */
+
+/** Stub chrome: storage lokal kosong; `sendMessage` tidak pernah menjawab. */
+function silentChrome(saved) {
+  return {
+    runtime: { id: 'uji-ekstensi', lastError: null, onMessage: { addListener() {} }, sendMessage() {} },
+    storage: {
+      local: {
+        get: () => Promise.resolve({ icColorHistory: [], icColorPrefs: {} }),
+        set: (values) => {
+          if (saved) saved.push(values);
+          return Promise.resolve();
+        }
+      }
+    }
+  };
+}
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test('menutup panel membatalkan tangkapan, frame, timer, dan melepas elemen terakhir', async () => {
+  const panel = loadColorPanel({ chrome: silentChrome() });
+  await panel.hooks.ready;
+  panel.hooks.open();
+  const state = panel.hooks.getState();
+  const els = panel.hooks.getEls();
+  const el = panel.document.createElement('div');
+  el.rect = { left: 0, top: 0, width: 200, height: 200 };
+  panel.document.body.appendChild(el);
+
+  panel.hooks.startPointPick();
+  assert.equal(state.picking, 'point');
+  assert.ok(panel.document.documentElement.classList.contains('ic-color-picking'));
+  panel.hooks.inspectElement(el, { pin: true, record: false });
+  assert.equal(state.lastElement, el);
+
+  // Tangkapan viewport yang belum dijawab service worker.
+  const pending = panel.hooks.pickPointAt(50, 50, el);
+  assert.equal(state.busy, 'capture');
+  assert.ok(panel.window.pendingTimers() >= 1);
+
+  panel.hooks.close();
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'cancelled');
+  assert.equal(state.open, false);
+  assert.equal(state.picking, null);
+  assert.equal(state.busy, null);
+  assert.equal(state.lastElement, null);
+  assert.equal(panel.window.pendingTimers(), 0);
+  assert.equal(panel.window.pendingFrames(), 0);
+  assert.ok(!panel.document.documentElement.classList.contains('ic-color-picking'));
+  assert.equal(els.host.hidden, true);
+  assert.equal(els.lens.hidden, true);
+
+  // Tidak ada pekerjaan yang muncul belakangan setelah ditutup.
+  await tick();
+  assert.equal(panel.window.pendingTimers(), 0);
+  assert.equal(panel.window.pendingFrames(), 0);
+});
+
+test('Esc saat tangkapan berjalan membatalkan permintaan tanpa menutup panel', async () => {
+  const panel = loadColorPanel({ chrome: silentChrome() });
+  await panel.hooks.ready;
+  panel.hooks.open();
+  const state = panel.hooks.getState();
+  panel.hooks.startPointPick();
+  const pending = panel.hooks.pickPointAt(10, 10, panel.document.createElement('div'));
+  assert.equal(state.busy, 'capture');
+
+  panel.document.dispatch('keydown', makeEvent('keydown', { key: 'Escape', target: panel.document.body }));
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'cancelled');
+  assert.equal(state.open, true);
+  assert.equal(state.busy, null);
+  assert.equal(state.picking, null);
+});
+
+test('tangkapan yang tidak dijawab berakhir karena batas waktu', async () => {
+  const panel = loadColorPanel({ chrome: silentChrome() });
+  await panel.hooks.ready;
+  panel.hooks.open();
+  const state = panel.hooks.getState();
+  const realSetTimeout = panel.window.setTimeout;
+  panel.window.setTimeout = (fn) => realSetTimeout(fn, 5);
+  try {
+    const result = await panel.hooks.pickPointAt(10, 10, panel.document.createElement('div'));
+    assert.equal(result.ok, false);
+    assert.match(result.error, /tidak menjawab/);
+    assert.equal(state.busy, null);
+    assert.equal(panel.window.pendingTimers(), 0);
+  } finally {
+    panel.window.setTimeout = realSetTimeout;
+  }
+});
+
+test('pemuatan gambar latar dibatalkan saat pemilihan dihentikan', async () => {
+  const panel = loadColorPanel();
+  const url = 'https://cdn.example.test/lambat.png';
+  panel.images.set(url, { hang: true });
+  const el = panel.document.createElement('div');
+  el.rect = { left: 0, top: 0, width: 200, height: 100 };
+  el.computed = { backgroundImage: 'url("' + url + '")', backgroundSize: 'auto', backgroundPosition: '0px 0px' };
+  const target = { element: el, url, kind: 'background' };
+
+  const pending = panel.hooks.sampleSameOrigin(target, 10, 10);
+  assert.equal(panel.window.pendingTimers(), 1);
+  panel.hooks.stopLiveDetection(true);
+  sameValue(await pending, { ok: false, reason: 'bg-load-failed' });
+  assert.equal(panel.window.pendingTimers(), 0);
+});
+
+test('pemuatan gambar yang menggantung berakhir karena batas waktu', async () => {
+  const panel = loadColorPanel();
+  const url = 'https://cdn.example.test/gantung.png';
+  panel.images.set(url, { hang: true });
+  const el = panel.document.createElement('div');
+  el.rect = { left: 0, top: 0, width: 200, height: 100 };
+  el.computed = { backgroundImage: 'url("' + url + '")', backgroundSize: 'auto', backgroundPosition: '0px 0px' };
+  const realSetTimeout = panel.window.setTimeout;
+  panel.window.setTimeout = (fn) => realSetTimeout(fn, 5);
+  try {
+    const result = await panel.hooks.sampleSameOrigin({ element: el, url, kind: 'background' }, 10, 10);
+    sameValue(result, { ok: false, reason: 'bg-load-failed' });
+    assert.equal(panel.window.pendingTimers(), 0);
+  } finally {
+    panel.window.setTimeout = realSetTimeout;
+  }
+});
+
+test('sampleViewportCapture melepas bitmap walau pembacaan piksel gagal', async () => {
+  const bitmap = {
+    width: 800,
+    height: 600,
+    closed: false,
+    close() {
+      this.closed = true;
+    }
+  };
+  window.captureBitmap = bitmap;
+  // Tanpa pixelAt, getImageData pada kanvas tiruan melempar.
+  const result = await hooks.sampleViewportCapture('data:image/png;base64,AAAA', 10, 10, { width: 800, height: 600 });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /tidak dapat dibaca/);
+  assert.equal(bitmap.closed, true);
+});
+
+test('scroll dan resize hanya menjadwalkan satu frame lensa', async () => {
+  const panel = loadColorPanel();
+  await panel.hooks.ready;
+  assert.equal(panel.window.dispatch('scroll'), 1);
+  panel.hooks.open();
+  panel.window.dispatch('scroll');
+  panel.window.dispatch('scroll');
+  panel.window.dispatch('resize');
+  assert.equal(panel.window.pendingFrames(), 1);
+  panel.window.flushFrames();
+  assert.equal(panel.window.pendingFrames(), 0);
+
+  panel.hooks.close();
+  panel.window.dispatch('scroll');
+  panel.window.dispatch('resize');
+  assert.equal(panel.window.pendingFrames(), 0);
+});
+
+test('preferensi disimpan langsung saat panel ditutup, bukan lewat timer', async () => {
+  const saved = [];
+  const panel = loadColorPanel({ chrome: silentChrome(saved) });
+  await panel.hooks.ready;
+  panel.hooks.open();
+  panel.hooks.startStyleLive();
+  assert.equal(panel.window.pendingTimers(), 1);
+  panel.hooks.close();
+  assert.equal(panel.window.pendingTimers(), 0);
+  await tick();
+  assert.equal(saved.length, 1);
+  sameValue(saved[0].icColorPrefs, { tab: 'live', side: 'right', collapsed: false, liveMode: 'style' });
+});
