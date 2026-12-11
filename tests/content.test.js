@@ -226,8 +226,13 @@ test('sorotan mode salin dilepas selama Detektor Warna memilih', () => {
   document.body.appendChild(page);
   document.body.appendChild(other);
 
+  const hover = (el) => {
+    document.dispatch('pointermove', makeEvent('pointermove', { target: el }));
+    window.flushFrames();
+  };
+
   api.activate();
-  document.dispatch('pointermove', makeEvent('pointermove', { target: page }));
+  hover(page);
   assert.ok(box.classList.contains('is-visible'));
   assert.ok(tip.classList.contains('is-visible'));
 
@@ -238,13 +243,13 @@ test('sorotan mode salin dilepas selama Detektor Warna memilih', () => {
   assert.ok(!tip.classList.contains('is-visible'));
 
   // Pergerakan pointer selama pemilihan tidak memunculkan sorotan lagi.
-  document.dispatch('pointermove', makeEvent('pointermove', { target: other }));
+  hover(other);
   assert.ok(!box.classList.contains('is-visible'));
   assert.ok(!tip.classList.contains('is-visible'));
 
   // Setelah pemilihan selesai, sorotan kembali normal.
   window.__IC_COLOR_PANEL__.isPicking = () => false;
-  document.dispatch('pointermove', makeEvent('pointermove', { target: other }));
+  hover(other);
   assert.ok(box.classList.contains('is-visible'));
   assert.ok(tip.classList.contains('is-visible'));
 });
@@ -425,14 +430,17 @@ test('kartu hover merangkum CSS ke tiga bagian dan melewati nilai bawaan', () =>
 });
 
 test('kartu hover muncul saat hover dan disembunyikan selama panel terbuka', () => {
-  const { document, hooks, api } = loadContent();
+  const { document, hooks, api, window } = loadContent();
   const tip = document.querySelector('.ic-tip');
   const page = document.createElement('div');
   page.rect = { left: 10, top: 20, width: 100, height: 50 };
   const other = document.createElement('p');
   document.body.appendChild(page);
   document.body.appendChild(other);
-  const hover = (el) => document.dispatch('pointermove', makeEvent('pointermove', { target: el }));
+  const hover = (el) => {
+    document.dispatch('pointermove', makeEvent('pointermove', { target: el }));
+    window.flushFrames();
+  };
 
   api.activate();
   hover(page);
@@ -456,7 +464,7 @@ test('kartu hover muncul saat hover dan disembunyikan selama panel terbuka', () 
 });
 
 test('P menyematkan kartu; T dan C mengganti mode salinan', () => {
-  const { document, hooks, api } = loadContent();
+  const { document, hooks, api, window } = loadContent();
   const page = document.createElement('div');
   const other = document.createElement('p');
   document.body.appendChild(page);
@@ -464,7 +472,10 @@ test('P menyematkan kartu; T dan C mengganti mode salinan', () => {
   const foot = document.querySelector('.ic-tip-foot');
   const tag = document.querySelector('.ic-tip-tag');
   const key = (k) => document.dispatch('keydown', makeEvent('keydown', { key: k, target: page }));
-  const hover = (el) => document.dispatch('pointermove', makeEvent('pointermove', { target: el }));
+  const hover = (el) => {
+    document.dispatch('pointermove', makeEvent('pointermove', { target: el }));
+    window.flushFrames();
+  };
 
   api.activate();
   hover(page);
@@ -591,4 +602,130 @@ test('posisi panel diingat saat ditutup dan dijepit ulang saat jendela mengecil'
   hooks.openPanel();
   assert.equal(panel.style.left, String(500 - 445 - 8) + 'px');
   assert.equal(panel.style.top, '8px');
+});
+
+/* ------------------------------------------------ berhenti total (stop) */
+
+test('Hentikan periksa: tidak ada frame, timer, atau balasan clipboard yang tersisa', async () => {
+  let resolveWrite = null;
+  const clipboard = { writeText: () => new Promise((resolve) => { resolveWrite = resolve; }) };
+  const { document, api, window } = loadContent({ clipboard });
+  const box = document.querySelector('.ic-box');
+  const tip = document.querySelector('.ic-tip');
+  const toast = document.querySelector('.ic-toast');
+  const badge = document.querySelector('.ic-badge');
+  const page = document.createElement('div');
+  page.rect = { left: 10, top: 20, width: 100, height: 50 };
+  document.body.appendChild(page);
+
+  api.activate();
+  document.dispatch('pointermove', makeEvent('pointermove', { target: page }));
+  window.flushFrames();
+  assert.ok(box.classList.contains('is-visible'));
+
+  // Klik menyalin: promise clipboard belum selesai dan timer "tersalin" berjalan.
+  document.dispatch('click', makeEvent('click', { target: page, clientX: 20, clientY: 30 }));
+  assert.equal(typeof resolveWrite, 'function');
+  assert.ok(window.pendingTimers() >= 1);
+
+  api.deactivate();
+  assert.equal(api.isActive(), false);
+  assert.equal(window.pendingFrames(), 0);
+  assert.equal(window.pendingTimers(), 0);
+  assert.ok(!box.classList.contains('is-visible'));
+  assert.ok(!tip.classList.contains('is-visible'));
+  assert.ok(!toast.classList.contains('is-visible'));
+  assert.ok(!badge.classList.contains('is-visible'));
+  assert.ok(!document.documentElement.classList.contains('ic-on'));
+
+  // Balasan clipboard yang datang belakangan tidak memunculkan toast.
+  resolveWrite();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(!toast.classList.contains('is-visible'));
+  assert.equal(window.pendingTimers(), 0);
+
+  // Scroll dan resize saat mode mati tidak menjadwalkan frame.
+  window.dispatch('scroll');
+  window.dispatch('resize');
+  assert.equal(window.pendingFrames(), 0);
+});
+
+test('frame hover yang tertunda dibatalkan saat mode dihentikan', () => {
+  const { document, api, window } = loadContent();
+  const box = document.querySelector('.ic-box');
+  const page = document.createElement('div');
+  page.rect = { left: 0, top: 0, width: 10, height: 10 };
+  document.body.appendChild(page);
+
+  api.activate();
+  document.dispatch('pointermove', makeEvent('pointermove', { target: page }));
+  assert.equal(window.pendingFrames(), 1);
+
+  api.deactivate();
+  assert.equal(window.pendingFrames(), 0);
+  assert.equal(window.flushFrames(), 0);
+  assert.ok(!box.classList.contains('is-visible'));
+});
+
+test('sorotan kembali saat kursor keluar panel menuju elemen yang sama', () => {
+  const { document, api, window } = loadContent();
+  const box = document.querySelector('.ic-box');
+  const tip = document.querySelector('.ic-tip');
+  const panel = document.querySelector('.ic-panel');
+  const page = document.createElement('div');
+  page.rect = { left: 10, top: 20, width: 100, height: 50 };
+  document.body.appendChild(page);
+  const hover = (el) => {
+    document.dispatch('pointermove', makeEvent('pointermove', { target: el }));
+    window.flushFrames();
+  };
+
+  api.activate();
+  hover(page);
+  assert.ok(box.classList.contains('is-visible'));
+  assert.ok(tip.classList.contains('is-visible'));
+
+  // Kursor masuk ke panel: sorotan disembunyikan, target terakhir diingat.
+  hover(panel);
+  assert.ok(!box.classList.contains('is-visible'));
+  assert.ok(!tip.classList.contains('is-visible'));
+
+  // Kursor keluar lagi ke elemen yang sama: sorotan muncul tanpa perlu
+  // berpindah ke elemen lain dulu.
+  hover(page);
+  assert.ok(box.classList.contains('is-visible'));
+  assert.ok(tip.classList.contains('is-visible'));
+});
+
+test('scroll menggeser sorotan tanpa membangun ulang kartu', () => {
+  const { document, api, window } = loadContent();
+  const box = document.querySelector('.ic-box');
+  const tip = document.querySelector('.ic-tip');
+  const page = document.createElement('div');
+  page.rect = { left: 10, top: 20, width: 100, height: 50 };
+  document.body.appendChild(page);
+
+  api.activate();
+  document.dispatch('pointermove', makeEvent('pointermove', { target: page }));
+  window.flushFrames();
+  const firstRow = document.querySelector('.ic-tip-row');
+  assert.equal(box.style.transform, 'translate(10px,20px)');
+
+  // Halaman digulir: beberapa event scroll hanya menghasilkan satu frame.
+  page.rect = { left: 10, top: -40, width: 100, height: 50 };
+  window.dispatch('scroll');
+  window.dispatch('scroll');
+  window.dispatch('scroll');
+  assert.equal(window.pendingFrames(), 1);
+  window.flushFrames();
+  assert.equal(window.pendingFrames(), 0);
+  assert.equal(box.style.transform, 'translate(10px,-40px)');
+  assert.ok(tip.classList.contains('is-visible'));
+  // Kartu tidak dirender ulang: node baris pertama tetap sama.
+  assert.equal(document.querySelector('.ic-tip-row'), firstRow);
+
+  // Setelah berhenti, scroll tidak menjadwalkan frame.
+  api.deactivate();
+  window.dispatch('scroll');
+  assert.equal(window.pendingFrames(), 0);
 });

@@ -26,6 +26,9 @@
   var MAX_ROOT_TOKENS = 150;
   var MAX_DB_ROWS = 120;
   var CAPTURE_COOLDOWN_MS = 650;
+  // Batas waktu kerja asinkron: tidak ada permintaan yang menggantung selamanya.
+  var IMAGE_TIMEOUT_MS = 8000;
+  var CAPTURE_TIMEOUT_MS = 10000;
   var TOAST_MS = 1800;
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var WHITE = { r: 255, g: 255, b: 255, a: 1 };
@@ -1244,29 +1247,60 @@
     return null;
   }
 
+  // Gambar latar yang sedang dimuat (paling banyak satu). Dibatalkan saat
+  // pemilihan dihentikan supaya tidak ada permintaan jaringan yang tertinggal.
+  var pendingImage = null;
+
+  function abortPendingImage() {
+    if (!pendingImage) return;
+    var pending = pendingImage;
+    pendingImage = null;
+    pending.cancel();
+  }
+
   /**
    * Muat gambar dan tunggu sampai bitmap-nya siap digambar. img.decode()
    * dipakai bila tersedia (menunggu decode penuh), onload menjadi fallback.
+   * Pemuatan dibatasi waktu dan dapat dibatalkan lewat abortPendingImage().
    */
   function loadImage(url, crossOrigin) {
+    abortPendingImage();
     return new Promise(function (resolve, reject) {
       var img = new Image();
       if (crossOrigin) img.crossOrigin = 'anonymous';
       var settled = false;
-      function finish() {
+      var timer = window.setTimeout(function () {
+        settle(false, new Error('Gambar gagal dimuat'));
+      }, IMAGE_TIMEOUT_MS);
+      function settle(ok, value) {
         if (settled) return;
         settled = true;
-        if (!img.naturalWidth || !img.naturalHeight) reject(new Error('Gambar kosong'));
-        else resolve(img);
+        window.clearTimeout(timer);
+        img.onload = null;
+        img.onerror = null;
+        if (pendingImage && pendingImage.img === img) pendingImage = null;
+        if (ok) resolve(value);
+        else reject(value);
+      }
+      pendingImage = {
+        img: img,
+        cancel: function () {
+          // Handler dilepas lebih dulu, lalu src diganti dengan data URL kosong
+          // agar browser membatalkan permintaan yang sedang berjalan.
+          settle(false, new Error('Gambar dibatalkan'));
+          try { img.src = 'data:,'; } catch (err) { /* abaikan */ }
+        }
+      };
+      function loaded() {
+        if (!img.naturalWidth || !img.naturalHeight) settle(false, new Error('Gambar kosong'));
+        else settle(true, img);
       }
       img.onload = function () {
-        if (typeof img.decode === 'function') img.decode().then(finish, finish);
-        else finish();
+        if (typeof img.decode === 'function') img.decode().then(loaded, loaded);
+        else loaded();
       };
       img.onerror = function () {
-        if (settled) return;
-        settled = true;
-        reject(new Error('Gambar gagal dimuat'));
+        settle(false, new Error('Gambar gagal dimuat'));
       };
       img.src = url;
     });
@@ -1506,9 +1540,17 @@
       return { ok: false, error: 'Kanvas 2D tidak tersedia' };
     }
     ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(bmp, x, y, 1, 1, 0, 0, 1, 1);
-    release();
-    var d = ctx.getImageData(0, 0, 1, 1).data;
+    var d;
+    try {
+      ctx.drawImage(bmp, x, y, 1, 1, 0, 0, 1, 1);
+      d = ctx.getImageData(0, 0, 1, 1).data;
+    } catch (err) {
+      return { ok: false, error: 'Piksel tangkapan tidak dapat dibaca' };
+    } finally {
+      // Bitmap tangkapan berukuran satu viewport: selalu dilepas, juga saat
+      // pembacaan gagal, supaya memorinya tidak menunggu pengumpul sampah.
+      release();
+    }
     var rgba = { r: d[0], g: d[1], b: d[2], a: Math.round((d[3] / 255) * 1000) / 1000 };
     var flat = rgba.a < 1 ? compositeOver(rgba, WHITE) : rgba;
     return { ok: true, hex: formatHex(flat), x: x, y: y, bitmapWidth: w, bitmapHeight: h };
@@ -1639,6 +1681,7 @@
 
   var els = {};
   var rafId = 0;
+  var lensRaf = 0;
   var pendingHover = null;
   var toastTimer = null;
   var prefsTimer = null;
@@ -1682,21 +1725,26 @@
     });
   }
 
+  /** Tulis preferensi sekarang (debounce 120 ms dibatalkan lebih dulu). */
+  function savePrefs() {
+    window.clearTimeout(prefsTimer);
+    prefsTimer = null;
+    // Tunggu pemuatan awal selesai agar nilai bawaan tidak menimpa preferensi tersimpan.
+    return storedReady.then(function () {
+      var payload = {};
+      payload[STORAGE_PREFS] = {
+        tab: state.tab,
+        side: state.side,
+        collapsed: state.collapsed,
+        liveMode: state.liveMode
+      };
+      return storageSet(payload);
+    });
+  }
+
   function scheduleSavePrefs() {
     window.clearTimeout(prefsTimer);
-    prefsTimer = window.setTimeout(function () {
-      // Tunggu pemuatan awal selesai agar nilai bawaan tidak menimpa preferensi tersimpan.
-      storedReady.then(function () {
-        var payload = {};
-        payload[STORAGE_PREFS] = {
-          tab: state.tab,
-          side: state.side,
-          collapsed: state.collapsed,
-          liveMode: state.liveMode
-        };
-        storageSet(payload);
-      });
-    }, 120);
+    prefsTimer = window.setTimeout(savePrefs, 120);
   }
 
   function addToHistory(entry) {
@@ -1757,7 +1805,11 @@
   function copyValue(text, label) {
     if (!text) return Promise.resolve(false);
     function report(ok) {
-      showPanelToast(ok ? (label || 'Nilai') + ' tersalin' : 'Gagal menyalin — pilih teks lalu salin manual', !ok);
+      // Balasan clipboard bisa datang setelah panel ditutup: jangan jadwalkan
+      // toast untuk panel yang sudah tidak terlihat.
+      if (state.open) {
+        showPanelToast(ok ? (label || 'Nilai') + ' tersalin' : 'Gagal menyalin — pilih teks lalu salin manual', !ok);
+      }
       return ok;
     }
     if (navigator.clipboard && window.isSecureContext) {
@@ -1817,7 +1869,9 @@
     if (!options || options.record !== false) addToHistory(state.current);
     if (state.built) {
       renderLive();
-      renderHarmony();
+      // Harmoni hanya dibangun ulang bila tabnya sedang terlihat; tab lain
+      // dirender penuh oleh renderAll() saat berpindah tab.
+      if (state.tab === 'harmoni') renderHarmony();
       renderLens();
     }
   }
@@ -1870,8 +1924,11 @@
 
   function stopLiveDetection(silent) {
     state.picking = null;
-    // Batalkan sampling lokal yang masih menunggu gambar latar dimuat.
+    // Batalkan sampling lokal yang masih menunggu gambar latar dimuat, dan
+    // tangkapan viewport yang belum dijawab service worker.
     pickSession++;
+    abortPendingImage();
+    cancelPendingCapture();
     if (rafId) {
       cancelFrame(rafId);
       rafId = 0;
@@ -1899,6 +1956,8 @@
 
   function startStyleLive() {
     ensureBuilt();
+    // Beralih mode membatalkan pekerjaan milik mode sebelumnya.
+    stopLiveDetection(true);
     if (!state.open) openPanel();
     state.collapsed = false;
     state.tab = 'live';
@@ -1915,6 +1974,8 @@
 
   function startPointPick() {
     ensureBuilt();
+    // Beralih mode membatalkan pekerjaan milik mode sebelumnya.
+    stopLiveDetection(true);
     if (!state.open) openPanel();
     state.collapsed = false;
     state.tab = 'live';
@@ -1995,17 +2056,43 @@
     );
   }
 
+  // Permintaan tangkapan yang belum dijawab (paling banyak satu).
+  var pendingCapture = null;
+
+  /** Batalkan tangkapan yang sedang menunggu balasan service worker. */
+  function cancelPendingCapture() {
+    captureSession++;
+    if (state.busy === 'capture') state.busy = null;
+    if (!pendingCapture) return;
+    var pending = pendingCapture;
+    pendingCapture = null;
+    pending.finish({ ok: false, error: 'cancelled' });
+  }
+
   function requestViewportCapture() {
     return new Promise(function (resolve) {
+      var settled = false;
+      var timer = null;
+      function finish(reply) {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        if (pendingCapture && pendingCapture.finish === finish) pendingCapture = null;
+        resolve(reply);
+      }
+      timer = window.setTimeout(function () {
+        finish({ ok: false, error: 'Service worker tidak menjawab — coba lagi' });
+      }, CAPTURE_TIMEOUT_MS);
+      pendingCapture = { finish: finish };
       try {
         chrome.runtime.sendMessage({ type: 'IC_COLOR_CAPTURE' }, function (reply) {
           var err = null;
           try { err = chrome.runtime.lastError; } catch (e) { /* noop */ }
-          if (err) resolve({ ok: false, error: err.message || 'Service worker tidak menjawab' });
-          else resolve(reply || { ok: false, error: 'Balasan tangkapan kosong' });
+          if (err) finish({ ok: false, error: err.message || 'Service worker tidak menjawab' });
+          else finish(reply || { ok: false, error: 'Balasan tangkapan kosong' });
         });
       } catch (err) {
-        resolve({ ok: false, error: 'Tangkapan tab memerlukan konteks ekstensi' });
+        finish({ ok: false, error: 'Tangkapan tab memerlukan konteks ekstensi' });
       }
     });
   }
@@ -2123,24 +2210,29 @@
   }
 
   function onDocPointerMove(e) {
-    if (!isPicking() || state.busy) return;
+    // Hanya saat benar-benar memilih (bukan saat pipet native atau tangkapan
+    // sedang berjalan): tidak ada frame yang dijadwalkan di luar kondisi itu.
+    if (!state.open || state.collapsed || state.busy || !state.picking) return;
     if (eventHitsOwnUi(e)) return;
     pendingHover = { target: e.target, x: e.clientX, y: e.clientY };
-    if (state.picking === 'point') {
-      updatePointLens(e.clientX, e.clientY);
-      return;
-    }
-    if (!rafId) {
-      rafId = requestFrame(function () {
-        rafId = 0;
-        if (!pendingHover || state.picking !== 'style' || state.pinned) return;
-        var item = pendingHover;
-        pendingHover = null;
-        if (!item.target || item.target.nodeType !== 1) return;
-        inspectElement(item.target, { pin: false, record: false });
-        updateElementLens(item.target);
-      });
-    }
+    if (rafId) return;
+    // Paling banyak satu pembaruan per frame; target terakhir menang.
+    rafId = requestFrame(function () {
+      rafId = 0;
+      var item = pendingHover;
+      if (!item || !state.picking || state.busy) return;
+      if (state.picking === 'point') {
+        // Posisi terakhir disimpan di pendingHover supaya renderLens() dapat
+        // memindahkannya saat halaman digulir.
+        updatePointLens(item.x, item.y);
+        return;
+      }
+      if (state.picking !== 'style' || state.pinned) return;
+      pendingHover = null;
+      if (!item.target || item.target.nodeType !== 1) return;
+      inspectElement(item.target, { pin: false, record: false });
+      updateElementLens(item.target);
+    });
   }
 
   function swallow(e) {
@@ -2169,7 +2261,9 @@
       setStatus('Dipinang dari ' + shortTag(e.target) + ' — klik Gaya elemen untuk lanjut live');
       notifyColorState();
     } else if (state.picking === 'point') {
-      pickPointAt(e.clientX, e.clientY, e.target);
+      pickPointAt(e.clientX, e.clientY, e.target).catch(function (err) {
+        setStatus(err && err.message ? err.message : 'Gagal membaca piksel', true);
+      });
     }
   }
 
@@ -2183,13 +2277,17 @@
   function onDocKeyDown(e) {
     // Fallback hanya untuk konteks non-ekstensi (demo); di ekstensi nyata
     // Alt+Shift+C ditangani oleh chrome.commands agar tidak terjadi toggle ganda.
-    var hasExt = false;
-    try { hasExt = !!(typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id); } catch (err) { /* noop */ }
-    if (!hasExt && e.altKey && e.shiftKey && (e.code === 'KeyC' || e.key === 'C' || e.key === 'c')) {
-      e.preventDefault();
-      e.stopPropagation();
-      togglePanel();
-      return;
+    // Pemeriksaan konteks hanya dilakukan bila kombinasinya memang ditekan,
+    // sehingga tombol lain nyaris tanpa biaya saat panel tertutup.
+    if (e.altKey && e.shiftKey && (e.code === 'KeyC' || e.key === 'C' || e.key === 'c')) {
+      var hasExt = false;
+      try { hasExt = !!(typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id); } catch (err) { /* noop */ }
+      if (!hasExt) {
+        e.preventDefault();
+        e.stopPropagation();
+        togglePanel();
+        return;
+      }
     }
 
     if (!state.open) return;
@@ -2205,8 +2303,7 @@
         e.preventDefault();
         e.stopPropagation();
         if (state.busy === 'capture' || state.picking) {
-          if (state.busy === 'capture') captureSession++;
-          state.busy = null;
+          // stopLiveDetection() membatalkan tangkapan dan gambar yang masih dimuat.
           stopLiveDetection(true);
           setStatus('Pemilihan dibatalkan');
           notifyColorState();
@@ -2225,7 +2322,11 @@
 
   function onViewportChange() {
     if (!state.built || !state.open) return;
-    renderLens();
+    if (lensRaf) return;
+    lensRaf = requestFrame(function () {
+      lensRaf = 0;
+      renderLens();
+    });
   }
 
   document.addEventListener('pointermove', onDocPointerMove, true);
@@ -3512,13 +3613,25 @@
 
   function closePanel() {
     if (!state.open) return;
+    // Tutup = berhenti total: sesi pipet, tangkapan piksel, pemuatan gambar,
+    // frame lensa, dan timer toast semuanya dihentikan. Referensi elemen
+    // halaman terakhir dilepas, dan preferensi yang belum sempat disimpan
+    // ditulis sekarang (bukan lewat timer).
     eyeSession++;
-    captureSession++;
-    state.busy = null;
     stopLiveDetection(true);
+    state.busy = null;
     state.open = false;
     state.pinned = false;
     state.confirmClear = false;
+    state.lastElement = null;
+    if (lensRaf) {
+      cancelFrame(lensRaf);
+      lensRaf = 0;
+    }
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+    if (els.toast) els.toast.hidden = true;
+    if (prefsTimer) savePrefs();
     document.documentElement.classList.remove('ic-color-picking');
     if (state.built) renderAll();
     notifyColorState();
