@@ -799,6 +799,126 @@ test('atribut sensitif di dalam SVG disensor pada keluaran aset', () => {
   assert.equal(svg.getAttribute('data-token'), 'tok-svg');
 });
 
+// --- SVG di dalam HTML yang dipotong ---------------------------------------
+
+/** SVG dengan `count` path; setiap path sekitar 60 karakter. */
+function appendSvg(document, parent, count, attrs) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  for (const name of Object.keys(attrs || {})) svg.setAttribute(name, attrs[name]);
+  for (let i = 0; i < count; i++) {
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', 'M' + i + ' ' + '0'.repeat(40));
+    svg.appendChild(path);
+  }
+  parent.appendChild(svg);
+  return svg;
+}
+
+test('SVG ikon di dalam tombol tetap utuh ketika HTML dipotong', () => {
+  const { hooks, document, api } = loadContent();
+  const button = withAttrs(document, 'button', { type: 'button', class: 'cc-button-component help-support-link', 'aria-label': 'Bantuan & Dukungan' });
+  const icon = withAttrs(document, 'span', { class: 'cc-icon-glyph' }, button);
+  appendSvg(document, icon, 12, { viewBox: '0 0 24 24', 'data-glyph': 'square-fill-question' });
+  const label = withAttrs(document, 'span', { class: 'label' }, button);
+  label.textContent = 'Bantuan & Dukungan '.repeat(40);
+
+  const result = hooks.outerHtml(button);
+  const text = result.text;
+
+  assert.equal(result.truncated, true);
+  assert.ok(result.kept > 500, String(result.kept));
+  assert.ok(text.includes('<svg viewBox="0 0 24 24" data-glyph="square-fill-question">'), text);
+  assert.ok(text.includes('</svg>'), text);
+  assert.equal((text.match(/<svg[\s>/]/g) || []).length, 1);
+  assert.equal((text.match(/<\/svg>/g) || []).length, 1);
+  // Path terakhir ikut terbawa: SVG tidak dibelah di tengah.
+  assert.ok(text.includes('<path d="M11 '), text);
+  assert.ok(text.endsWith(' ...'), text);
+
+  const block = hooks.htmlBlock(button);
+  assert.ok(block.startsWith('HTML (dipotong, ' + result.kept + '/' + result.raw + ' karakter, SVG utuh)'), block);
+  assert.ok(api.buildPayload(button, 'lengkap').includes('</svg>'));
+  assert.ok(api.buildPayload(button, 'html').includes('</svg>'));
+});
+
+test('HTML tanpa SVG tetap dipotong pada batas 500 karakter', () => {
+  const { hooks, document } = loadContent();
+  const div = withAttrs(document, 'div', { class: 'panjang' });
+  div.textContent = 'x'.repeat(900);
+  const open = '<div class="panjang">';
+
+  const result = hooks.outerHtml(div);
+  assert.equal(result.truncated, true);
+  assert.equal(result.kept, 500);
+  assert.equal(result.text, open + 'x'.repeat(500 - open.length) + ' ...');
+  assert.ok(hooks.htmlBlock(div).startsWith('HTML (dipotong, 500/'), hooks.htmlBlock(div));
+});
+
+test('SVG yang melebihi batas ukuran tetap dipotong dengan catatan', () => {
+  const { hooks, document } = loadContent();
+  const button = withAttrs(document, 'button', { type: 'button' });
+  appendSvg(document, button, 60, { viewBox: '0 0 24 24' });
+
+  const result = hooks.outerHtml(button);
+  assert.equal(result.truncated, true);
+  assert.ok(result.svgCut > 2000, String(result.svgCut));
+  assert.equal(result.kept, 2000 + '<button type="button">'.length);
+  assert.ok(!result.text.includes('</svg>'), result.text);
+
+  const block = hooks.htmlBlock(button);
+  assert.ok(block.includes('(SVG dipotong, 2000/' + result.svgCut + ' karakter)'), block);
+});
+
+test('SVG yang tidak muat dalam batas total tidak dibelah', () => {
+  const { hooks, document } = loadContent();
+  const wrap = withAttrs(document, 'div', { class: 'ikon' });
+  appendSvg(document, wrap, 24, { viewBox: '0 0 24 24', 'data-glyph': 'ikon-pertama' });
+  appendSvg(document, wrap, 24, { viewBox: '0 0 24 24', 'data-glyph': 'ikon-kedua' });
+
+  const result = hooks.outerHtml(wrap);
+  const text = result.text;
+  assert.equal(result.truncated, true);
+  assert.ok(text.includes('data-glyph="ikon-pertama"'), text);
+  assert.ok(text.includes('</svg>'), text);
+  assert.ok(!text.includes('ikon-kedua'), text);
+  assert.equal((text.match(/<svg[\s>/]/g) || []).length, 1);
+  assert.equal((text.match(/<\/svg>/g) || []).length, 1);
+});
+
+test('SVG bersarang dihitung sebagai satu SVG utuh', () => {
+  const { hooks, document } = loadContent();
+  const button = withAttrs(document, 'button', { type: 'button' });
+  const outer = appendSvg(document, button, 8, { viewBox: '0 0 24 24', 'data-glyph': 'luar' });
+  appendSvg(document, outer, 8, { viewBox: '0 0 10 10', 'data-glyph': 'dalam' });
+  withAttrs(document, 'span', {}, button).textContent = 'x'.repeat(700);
+
+  const text = hooks.outerHtml(button).text;
+  assert.ok(text.includes('data-glyph="dalam"'), text);
+  assert.ok(text.includes('</svg></svg>'), text);
+  assert.equal((text.match(/<svg[\s>/]/g) || []).length, 2);
+  assert.equal((text.match(/<\/svg>/g) || []).length, 2);
+});
+
+test('nilai sensitif di dalam SVG yang dipertahankan utuh tetap disensor', () => {
+  const { hooks, document } = loadContent();
+  const button = withAttrs(document, 'button', { type: 'button' });
+  const svg = appendSvg(document, button, 12, { viewBox: '0 0 24 24' });
+  // Atribut ini berada setelah batas 500 karakter lama.
+  const rect = document.createElementNS(SVG_NS, 'rect');
+  rect.setAttribute('data-token', 'tok-svg-terlambat');
+  rect.setAttribute('data-secret', 'sec-svg-terlambat');
+  rect.setAttribute('fill', '#ff0000');
+  svg.appendChild(rect);
+  withAttrs(document, 'span', {}, button).textContent = 'x'.repeat(700);
+
+  const text = hooks.outerHtml(button).text;
+  assert.ok(text.includes('</svg>'), text);
+  assert.ok(text.includes('fill="#ff0000"'), text);
+  assert.ok(!text.includes('tok-svg-terlambat'), text);
+  assert.ok(!text.includes('sec-svg-terlambat'), text);
+  assert.equal(rect.getAttribute('data-token'), 'tok-svg-terlambat');
+});
+
 test('nilai sensitif tidak dipakai sebagai kandidat selector', () => {
   const { hooks, document } = loadContent();
   const link = withAttrs(document, 'a', { href: 'https://x.test/cb?access_token=abc123', class: 'tautan' });
