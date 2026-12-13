@@ -857,6 +857,74 @@
     return compactDataUri(value);
   }
 
+  /* Batas MAX_HTML berlaku untuk konten di luar SVG. Ikon SVG yang terbelah
+     di tengah tidak dapat dipakai, jadi setiap <svg> yang dilewati sebelum
+     batas itu ikut utuh selama total keluaran tidak melebihi MAX_HTML +
+     MAX_SVG. SVG yang lebih besar dari MAX_SVG tetap dipotong dan diberi
+     catatan tersendiri. */
+
+  // Indeks tepat setelah </svg> yang menutup <svg> di posisi start, atau -1
+  // bila tidak ada penutup. SVG bersarang dihitung.
+  function svgEnd(html, start) {
+    var depth = 0;
+    var re = /<svg[\s>/]|<\/svg\s*>/gi;
+    re.lastIndex = start;
+    var m;
+    while ((m = re.exec(html)) !== null) {
+      if (m[0].charAt(1) === '/') {
+        depth--;
+        if (depth === 0) return m.index + m[0].length;
+      } else {
+        depth++;
+      }
+    }
+    return -1;
+  }
+
+  // Potong HTML tanpa membelah SVG. Mengembalikan teks hasil, jumlah karakter
+  // yang dipertahankan, dan panjang SVG yang dipotong karena melebihi MAX_SVG.
+  function truncateHtmlKeepingSvg(html) {
+    var out = '';
+    var pos = 0;
+    var budget = MAX_HTML;
+    var maxTotal = MAX_HTML + MAX_SVG;
+    var svgCut = 0;
+    var re = /<svg[\s>/]/gi;
+    var m;
+    while ((m = re.exec(html)) !== null) {
+      var start = m.index;
+      var chunk = html.slice(pos, start);
+      if (chunk.length > budget) {
+        out += chunk.slice(0, budget);
+        return { text: out, kept: out.length, svgCut: svgCut };
+      }
+      out += chunk;
+      budget -= chunk.length;
+      pos = start;
+
+      var end = svgEnd(html, start);
+      if (end === -1) {
+        // <svg> tanpa penutup: perlakukan sisanya sebagai konten biasa.
+        out += html.slice(start, start + budget);
+        return { text: out, kept: out.length, svgCut: svgCut };
+      }
+      var len = end - start;
+      if (len > MAX_SVG) {
+        out += html.slice(start, start + MAX_SVG);
+        return { text: out, kept: out.length, svgCut: len };
+      }
+      if (out.length + len > maxTotal) {
+        // SVG ini tidak muat: berhenti sebelum SVG, jangan dibelah.
+        return { text: out, kept: out.length, svgCut: svgCut };
+      }
+      out += html.slice(start, end);
+      pos = end;
+      re.lastIndex = end;
+    }
+    out += html.slice(pos, pos + budget);
+    return { text: out, kept: out.length, svgCut: svgCut };
+  }
+
   function outerHtml(el) {
     var raw;
     try {
@@ -872,13 +940,17 @@
     }
     var html = compactDataUri(raw);
     if (html.length <= MAX_HTML) {
-      return { text: html, truncated: false, total: html.length, raw: raw.length };
+      return { text: html, truncated: false, total: html.length, raw: raw.length, kept: html.length, svgCut: 0 };
     }
+    var cut = truncateHtmlKeepingSvg(html);
+    var truncated = cut.kept < html.length;
     return {
-      text: html.slice(0, MAX_HTML) + ' ...',
-      truncated: true,
+      text: truncated ? cut.text + ' ...' : cut.text,
+      truncated: truncated,
       total: html.length,
-      raw: raw.length
+      raw: raw.length,
+      kept: cut.kept,
+      svgCut: cut.svgCut
     };
   }
 
@@ -1659,7 +1731,9 @@
     var html = outerHtml(el);
     var head;
     if (html.truncated) {
-      head = 'HTML (dipotong, ' + MAX_HTML + '/' + html.raw + ' karakter)';
+      head = 'HTML (dipotong, ' + html.kept + '/' + html.raw + ' karakter' +
+        (html.kept > MAX_HTML ? ', SVG utuh' : '') + ')';
+      if (html.svgCut) head += '\n(SVG dipotong, ' + MAX_SVG + '/' + html.svgCut + ' karakter)';
     } else if (html.raw !== html.text.length) {
       head = 'HTML (' + html.raw + ' karakter, data URI dipadatkan)';
     } else {
