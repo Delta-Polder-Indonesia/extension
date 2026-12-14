@@ -361,11 +361,17 @@ class StubElement {
     this.childNodes = [];
     this.parentElement = null;
     this.listeners = Object.create(null);
+    // Prioritas (!important) dicatat terpisah, seperti CSSStyleDeclaration.
+    const priorities = Object.create(null);
     this.style = {
       cssText: '',
-      setProperty(name, value) { this[name] = value; },
+      setProperty(name, value, priority) {
+        this[name] = value;
+        if (priority) priorities[name] = priority; else delete priorities[name];
+      },
       getPropertyValue(name) { return this[name] === undefined ? '' : this[name]; },
-      removeProperty(name) { delete this[name]; }
+      getPropertyPriority(name) { return priorities[name] || ''; },
+      removeProperty(name) { delete this[name]; delete priorities[name]; }
     };
     this.computed = null;
     this.rect = null;
