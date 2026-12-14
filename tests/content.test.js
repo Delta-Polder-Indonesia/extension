@@ -1774,3 +1774,204 @@ test('injeksi ganda content.js tidak menggandakan listener dan panel', () => {
   assert.equal(twice.document.querySelectorAll('.ic-box').length, 1);
   assert.equal(twice.document.querySelectorAll('.ic-tip').length, 1);
 });
+
+/* ------------------------------------------------------- klik kanan = tekan */
+
+/** Klik kanan lengkap (pointerdown + pointerup, tombol 2) pada `target`. */
+function rightClick(document, target, extra) {
+  const props = Object.assign({
+    target: target,
+    button: 2,
+    buttons: 2,
+    pointerId: 1,
+    pointerType: 'mouse',
+    clientX: 12,
+    clientY: 34
+  }, extra || {});
+  const down = document.dispatch('pointerdown', makeEvent('pointerdown', props));
+  const up = document.dispatch('pointerup', makeEvent('pointerup', props));
+  return { down: down, up: up };
+}
+
+test('klik kanan menekan elemen halaman seperti klik kiri tanpa menyalin', () => {
+  const copied = [];
+  const { document, api } = loadContent({ clipboard: { writeText: (text) => { copied.push(text); return Promise.resolve(); } } });
+  const button = withAttrs(document, 'button', { id: 'tombol' });
+  const seen = [];
+  const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
+  for (const type of types) {
+    button.addEventListener(type, (e) => {
+      seen.push(type + ':' + e.button + ':' + e.clientX + ',' + e.clientY + ':' + e.isTrusted);
+    });
+  }
+  const docClicks = [];
+  document.addEventListener('click', () => docClicks.push('doc'), false);
+
+  api.activate();
+  const press = rightClick(document, button);
+  // Event kanan yang asli ditahan; halaman hanya menerima urutan klik kiri buatan.
+  assert.equal(press.down.defaultPrevented, true);
+  assert.equal(press.down.immediateStopped, true);
+  assert.equal(press.up.defaultPrevented, true);
+  assert.equal(press.up.immediateStopped, true);
+  assert.deepEqual(seen, [
+    'pointerdown:0:12,34:false',
+    'mousedown:0:12,34:false',
+    'pointerup:0:12,34:false',
+    'mouseup:0:12,34:false',
+    'click:0:12,34:false'
+  ]);
+  assert.deepEqual(docClicks, ['doc']);
+  assert.equal(copied.length, 0, 'klik kanan tidak boleh menyalin');
+
+  // Klik kiri tetap menyalin dan tidak sampai ke halaman.
+  const click = document.dispatch('click', makeEvent('click', { target: button, clientX: 12, clientY: 34 }));
+  assert.equal(click.defaultPrevented, true);
+  assert.equal(click.immediateStopped, true);
+  assert.equal(seen.length, 5);
+  assert.deepEqual(docClicks, ['doc']);
+  assert.equal(copied.length, 1);
+});
+
+test('klik kanan tidak menekan saat mode mati, di panel ekstensi, atau saat Detektor Warna memilih', () => {
+  const { document, api, window } = loadContent();
+  const button = withAttrs(document, 'button', { id: 'tombol' });
+  const startButton = document.querySelector('.ic-start');
+  let pressed = 0;
+  button.addEventListener('click', () => { pressed++; });
+
+  // Mode mati.
+  rightClick(document, button);
+  assert.equal(pressed, 0);
+
+  api.activate();
+
+  // Tekan di dalam panel ekstensi, lepas di halaman: bukan klik kanan pada halaman.
+  document.dispatch('pointerdown', makeEvent('pointerdown', { target: startButton, button: 2, pointerType: 'mouse' }));
+  document.dispatch('pointerup', makeEvent('pointerup', { target: button, button: 2, pointerType: 'mouse' }));
+  assert.equal(pressed, 0);
+
+  // Tekan dan lepas di dalam panel ekstensi.
+  document.dispatch('pointerdown', makeEvent('pointerdown', { target: startButton, button: 2, pointerType: 'mouse' }));
+  document.dispatch('pointerup', makeEvent('pointerup', { target: startButton, button: 2, pointerType: 'mouse' }));
+  assert.equal(pressed, 0);
+
+  // Detektor Warna sedang memilih.
+  window.__IC_COLOR_PANEL__ = { isPicking: () => true };
+  rightClick(document, button);
+  assert.equal(pressed, 0);
+
+  // Setelah itu klik kanan kembali menekan.
+  delete window.__IC_COLOR_PANEL__;
+  rightClick(document, button);
+  assert.equal(pressed, 1);
+});
+
+test('menu konteks halaman ditahan saat mode inspeksi aktif', () => {
+  const { document, api } = loadContent();
+  const page = withAttrs(document, 'div', { id: 'kartu' });
+  const startButton = document.querySelector('.ic-start');
+  const seen = [];
+  document.addEventListener('contextmenu', () => seen.push('doc'), false);
+
+  // Mode mati: menu konteks halaman tetap muncul.
+  let ev = document.dispatch('contextmenu', makeEvent('contextmenu', { target: page }));
+  assert.equal(ev.defaultPrevented, false);
+
+  api.activate();
+  ev = document.dispatch('contextmenu', makeEvent('contextmenu', { target: page }));
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(ev.immediateStopped, true);
+
+  // Di dalam panel ekstensi tetap lolos.
+  ev = document.dispatch('contextmenu', makeEvent('contextmenu', { target: startButton }));
+  assert.equal(ev.defaultPrevented, false);
+  assert.deepEqual(seen, ['doc', 'doc']);
+});
+
+test('klik kanan membuka picker native untuk select dan input tanggal', () => {
+  const { document, api } = loadContent();
+  const select = withAttrs(document, 'select', { id: 'pilihan' });
+  const date = withAttrs(document, 'input', { type: 'date', id: 'tanggal' });
+  const text = withAttrs(document, 'input', { type: 'text', id: 'teks' });
+  const calls = [];
+  select.showPicker = () => { calls.push('select'); };
+  date.showPicker = () => { calls.push('date'); };
+  text.showPicker = () => { calls.push('text'); };
+
+  api.activate();
+  rightClick(document, select);
+  rightClick(document, date);
+  rightClick(document, text);
+  assert.deepEqual(calls, ['select', 'date']);
+
+  // Halaman yang mencegah default mousedown tidak mendapat picker native.
+  const guarded = withAttrs(document, 'select', { id: 'kustom' });
+  guarded.showPicker = () => { calls.push('kustom'); };
+  guarded.addEventListener('mousedown', (e) => e.preventDefault());
+  rightClick(document, guarded);
+  assert.deepEqual(calls, ['select', 'date']);
+
+  // showPicker yang melempar error tidak menghentikan apa pun.
+  const broken = withAttrs(document, 'select', { id: 'rusak' });
+  broken.showPicker = () => { throw new Error('NotAllowedError'); };
+  assert.doesNotThrow(() => rightClick(document, broken));
+});
+
+test('sentuhan tidak memicu tekanan: hanya tombol kanan mouse atau pen', () => {
+  const { document, api } = loadContent();
+  const button = withAttrs(document, 'button', { id: 'tombol' });
+  let pressed = 0;
+  button.addEventListener('click', () => { pressed++; });
+
+  api.activate();
+  const props = { target: button, button: 2, pointerType: 'touch', pointerId: 5 };
+  document.dispatch('pointerdown', makeEvent('pointerdown', props));
+  document.dispatch('pointerup', makeEvent('pointerup', props));
+  assert.equal(pressed, 0);
+
+  // Tekan lama (contextmenu) ditahan tanpa tekanan.
+  const ev = document.dispatch('contextmenu', makeEvent('contextmenu', { target: button }));
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(pressed, 0);
+});
+
+test('klik kanan menekan elemen di dalam shadow DOM', () => {
+  const { document, api } = loadContent();
+  const host = withAttrs(document, 'div', { id: 'host' });
+  const inner = document.createElement('button');
+  host.appendChild(inner);
+  let pressed = 0;
+  inner.addEventListener('click', () => { pressed++; });
+
+  api.activate();
+  rightClick(document, host, { composedPath: () => [inner, host, document.body, document.documentElement, document] });
+  assert.equal(pressed, 1);
+});
+
+test('pointerdown yang dibatalkan halaman membuat mousedown dan mouseup tidak dikirim', () => {
+  const { document, api } = loadContent();
+  const button = withAttrs(document, 'button', { id: 'tombol' });
+  const seen = [];
+  button.addEventListener('pointerdown', (e) => { seen.push('pointerdown'); e.preventDefault(); });
+  button.addEventListener('mousedown', () => seen.push('mousedown'));
+  button.addEventListener('pointerup', () => seen.push('pointerup'));
+  button.addEventListener('mouseup', () => seen.push('mouseup'));
+  button.addEventListener('click', () => seen.push('click'));
+
+  api.activate();
+  rightClick(document, button);
+  assert.deepEqual(seen, ['pointerdown', 'pointerup', 'click']);
+});
+
+test('klik buatan dari skrip halaman tetap ditahan saat mode inspeksi aktif', () => {
+  const { document, api, window } = loadContent();
+  const button = withAttrs(document, 'button', { id: 'tombol' });
+  let pressed = 0;
+  button.addEventListener('click', () => { pressed++; });
+
+  api.activate();
+  // Halaman memanggil button.click() sendiri, bukan dari klik kanan ekstensi.
+  button.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  assert.equal(pressed, 0);
+});

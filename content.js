@@ -9,7 +9,9 @@
  *   3. Hover   -> kotak sorotan + kartu ringkasan CSS elemen (Tata letak,
  *                 Tipografi, Kotak & efek). P menyematkan kartu.
  *   4. Klik    -> cegah aksi bawaan, salin data sesuai format ke clipboard.
- *   5. Escape  -> keluar dari mode inspeksi (atau menutup panel bila mode mati).
+ *   5. Klik kanan -> menekan elemen seperti klik kiri biasa (tombol, select,
+ *                 collapse) tanpa menyalin.
+ *   6. Escape  -> keluar dari mode inspeksi (atau menutup panel bila mode mati).
  *
  * Vanilla JavaScript, tanpa dependensi eksternal, tanpa emoji.
  * Antarmuka: panel bertema gelap, kartu hover terang, sudut membulat.
@@ -2518,6 +2520,7 @@
   }
 
   function onClick(e) {
+    if (isScripted(e)) return;
     if (!active || colorPicking()) return;
     if (isUiNode(e.target)) return; // panel menangani kliknya sendiri.
 
@@ -2538,10 +2541,89 @@
   // Event yang membuat tombol atau kontrol halaman bereaksi sebelum click.
   var SWALLOW_EVENTS = ['pointerdown', 'pointerup', 'mouseup', 'touchstart', 'touchend'];
 
+  // Event buatan skrip ini (klik kanan yang diperlakukan sebagai klik kiri)
+  // diberi tanda agar tidak ditahan lagi oleh handler ekstensi.
+  var scriptedEvents = [];
+
+  function isScripted(e) {
+    return scriptedEvents.indexOf(e) !== -1;
+  }
+
+  // Target sebenarnya di dalam shadow DOM; dari luar event melihat host-nya.
+  function deepTarget(e) {
+    var path = typeof e.composedPath === 'function' ? e.composedPath() : null;
+    return path && path.length ? path[0] : e.target;
+  }
+
+  // <select> dan input tanggal tidak membuka picker dari klik buatan.
+  function openNativePicker(el, down, click) {
+    if (!el || typeof el.showPicker !== 'function') return;
+    if ((down && down.defaultPrevented) || click.defaultPrevented) return;
+    var tag = localTag(el);
+    var type = tag === 'input' ? String(el.getAttribute('type') || '').toLowerCase() : '';
+    if (tag !== 'select' && !(tag === 'input' && /^(?:date|time|datetime-local|month|week|color)$/.test(type))) return;
+    try {
+      el.showPicker();
+    } catch (err) { /* picker tidak bisa dibuka: biarkan */ }
+  }
+
+  /**
+   * Perlakukan klik kanan sebagai klik kiri biasa pada elemen halaman: tombol,
+   * select, dan collapse bisa dibuka tanpa menyalin. Event kanan yang asli
+   * tetap ditahan; halaman menerima urutan pointer/mouse buatan.
+   */
+  function pressElement(el, source) {
+    if (!el || el.nodeType !== 1 || typeof el.dispatchEvent !== 'function') return;
+    var x = typeof source.clientX === 'number' ? source.clientX : 0;
+    var y = typeof source.clientY === 'number' ? source.clientY : 0;
+
+    function pointer(type, buttons) {
+      return new window.PointerEvent(type, {
+        bubbles: true, cancelable: true, composed: true, view: window,
+        clientX: x, clientY: y, button: 0, buttons: buttons,
+        pointerId: source.pointerId, pointerType: 'mouse', isPrimary: true
+      });
+    }
+
+    function mouse(type, buttons) {
+      return new window.MouseEvent(type, {
+        bubbles: true, cancelable: true, composed: true, view: window,
+        clientX: x, clientY: y, button: 0, buttons: buttons, detail: 1
+      });
+    }
+
+    var hasPointer = typeof window.PointerEvent === 'function';
+    var down = mouse('mousedown', 1);
+    var click = mouse('click', 0);
+    var sequence = hasPointer
+      ? [pointer('pointerdown', 1), down, pointer('pointerup', 0), mouse('mouseup', 0), click]
+      : [down, mouse('mouseup', 0), click];
+
+    for (var i = 0; i < sequence.length; i++) scriptedEvents.push(sequence[i]);
+    try {
+      for (var j = 0; j < sequence.length; j++) {
+        var ev = sequence[j];
+        // Pointerdown yang dibatalkan halaman membuat browser tidak mengirim
+        // mousedown/mouseup; click tetap dikirim.
+        if (hasPointer && sequence[0].defaultPrevented && (ev.type === 'mousedown' || ev.type === 'mouseup')) continue;
+        el.dispatchEvent(ev);
+      }
+    } finally {
+      scriptedEvents.length = 0;
+    }
+    openNativePicker(el, down, click);
+  }
+
+  // Tombol kanan yang sedang ditekan di halaman (bukan di panel ekstensi).
+  var rightPress = false;
+
   // Event di atas ditahan penuh saat mode inspeksi aktif, supaya klik untuk
   // menyalin tidak ikut memicu aksi halaman. Event di dalam UI ekstensi tetap
   // lolos agar panel bisa dipakai normal.
   function onSwallow(e) {
+    if (isScripted(e)) return;
+    var pressed = rightPress;
+    if (e.type === 'pointerup') rightPress = false;
     if (!active || colorPicking() || isUiNode(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -2549,7 +2631,24 @@
     if (e.type === 'touchend') {
       var touch = e.changedTouches && e.changedTouches[0];
       copyElement(touch && touch.target ? touch.target : e.target);
+      return;
     }
+    if (e.type === 'pointerdown') {
+      if (e.button === 2) rightPress = true;
+      return;
+    }
+    if (e.type === 'pointerup' && e.button === 2 && pressed && e.pointerType !== 'touch') {
+      pressElement(deepTarget(e), e);
+    }
+  }
+
+  // Menu konteks halaman tidak dibuka saat mode inspeksi aktif.
+  function onContextMenu(e) {
+    if (isScripted(e)) return;
+    if (!active || colorPicking() || isUiNode(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
   }
 
   function onKeyDown(e) {
@@ -2656,12 +2755,15 @@
   document.addEventListener('click', onClick, true);
   document.addEventListener('auxclick', onAuxClick, true);
   document.addEventListener('mousedown', function (e) {
+    if (isScripted(e)) return;
     if (active && !colorPicking() && !isUiNode(e.target)) e.preventDefault();
   }, true);
   SWALLOW_EVENTS.forEach(function (type) {
     // touchstart wajib non-pasif: listener pasif tidak bisa preventDefault.
     document.addEventListener(type, onSwallow, { capture: true, passive: false });
   });
+  document.addEventListener('contextmenu', onContextMenu, true);
+  document.addEventListener('pointercancel', function () { rightPress = false; }, true);
   document.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('scroll', onReposition, true);
   window.addEventListener('resize', onResize);
