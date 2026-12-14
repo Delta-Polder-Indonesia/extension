@@ -1975,3 +1975,48 @@ test('klik buatan dari skrip halaman tetap ditahan saat mode inspeksi aktif', ()
   button.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
   assert.equal(pressed, 0);
 });
+
+/* ------------------------------------------- panel ringkas & latar terkunci */
+
+test('panel utama berukuran ringkas dalam px dan selalu bertema gelap', () => {
+  const css = fs.readFileSync(path.join(ROOT, 'content.css'), 'utf8');
+  const start = css.indexOf('/* --- Panel utama');
+  const end = css.indexOf('/* --- Toast salin');
+  assert.ok(start > 0 && end > start, 'bagian panel harus ada');
+  const panel = css.slice(start, end);
+
+  const width = /\.ic-panel\s*\{[^}]*?\bwidth:\s*(\d+(?:\.\d+)?)px\s*!important/s.exec(panel);
+  assert.ok(width, 'lebar panel harus px');
+  assert.ok(Number(width[1]) <= 360, 'lebar panel harus ringkas (<= 360px), dapat ' + width[1] + 'px');
+
+  const sizes = [...panel.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)].map((m) => Number(m[1]));
+  assert.ok(sizes.length >= 10, 'ukuran font panel harus ditemukan');
+  for (const size of sizes) assert.ok(size <= 16, 'font-size ' + size + 'px terlalu besar untuk panel ringkas');
+
+  // Tidak ada satuan rem/em untuk ukuran panel: font akar halaman tidak boleh
+  // mengubah besar panel.
+  assert.equal(/\b(width|height|padding|margin|gap|font-size):\s*[\d.]+(rem|em)\b/.test(panel), false);
+
+  assert.match(panel, /\.ic-panel\s*\{[^}]*background:\s*#141416\s*!important/s);
+  assert.match(panel, /\.ic-panel\s*\{[^}]*color-scheme:\s*dark\s*!important/s);
+  assert.match(css, /\.ic-toast\s*\{[^}]*color-scheme:\s*dark\s*!important/s);
+});
+
+test('latar gelap panel dipasang inline dengan !important', () => {
+  const { document } = loadContent();
+  const panel = document.querySelector('.ic-panel');
+  const head = document.querySelector('.ic-card-head');
+  const settings = document.querySelector('.ic-settings');
+  const tool = document.querySelector('.ic-tool-btn');
+
+  assert.equal(panel.style.getPropertyValue('background'), '#141416');
+  assert.equal(panel.style.getPropertyPriority('background'), 'important');
+  assert.equal(panel.style.getPropertyValue('color'), '#ffffff');
+  assert.equal(panel.style.getPropertyPriority('color'), 'important');
+  assert.equal(head.style.getPropertyValue('background'), '#18181b');
+  assert.equal(head.style.getPropertyPriority('background'), 'important');
+  assert.equal(settings.style.getPropertyValue('background'), '#1e1e21');
+  assert.equal(settings.style.getPropertyPriority('background'), 'important');
+  // Tombol Detektor Warna tidak dipin supaya efek hover-nya tetap bekerja.
+  assert.equal(tool.style.getPropertyValue('background'), '');
+});

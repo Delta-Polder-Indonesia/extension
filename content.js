@@ -306,6 +306,17 @@
   host.appendChild(panel);
   host.appendChild(toast);
 
+  // Pengaman latar gelap: dipasang inline dengan !important supaya CSS halaman
+  // atau ekstensi lain tidak bisa mengubah panel menjadi putih. Tombol Detektor
+  // Warna sengaja tidak dipin agar efek hover-nya tetap bekerja.
+  function pinDark(el, background, color) {
+    el.style.setProperty('background', background, 'important');
+    if (color) el.style.setProperty('color', color, 'important');
+  }
+  pinDark(panel, '#141416', '#ffffff');
+  pinDark(cardHead, '#18181b');
+  pinDark(settings, '#1e1e21');
+
   // Versi mengikuti manifest. Tautan rating hanya diarahkan ke Chrome Web Store
   // bila ekstensi memang dipasang dari sana (manifest punya update_url); untuk
   // ekstensi belum terbit tautan tetap '#' dan tidak menavigasi halaman.
