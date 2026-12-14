@@ -572,6 +572,32 @@ class StubElement {
     if (index >= 0) list.splice(index, 1);
   }
 
+  /**
+   * Kirim event ke elemen ini dan leluhurnya seperti DOM: capture dari
+   * dokumen ke bawah, listener target, lalu bubble kembali ke dokumen.
+   */
+  dispatchEvent(ev) {
+    if (!ev.target) ev.target = this;
+    const chain = [];
+    for (let node = this; node; node = node.parentElement) chain.unshift(node);
+    const ancestors = chain.slice(0, -1);
+    const doc = this.ownerDocument;
+    const run = (entries) => {
+      for (const entry of (entries || []).slice()) {
+        if (ev.immediateStopped) return;
+        entry.fn(ev);
+      }
+    };
+    const capture = (node) => run((node.listeners[ev.type] || []).filter((e) => e.capture));
+    const bubble = (node) => run((node.listeners[ev.type] || []).filter((e) => !e.capture));
+    if (doc) capture(doc);
+    for (const node of ancestors) capture(node);
+    run(this.listeners[ev.type]);
+    for (const node of ancestors.slice().reverse()) bubble(node);
+    if (doc) bubble(doc);
+    return !ev.defaultPrevented;
+  }
+
   matches(selector) {
     return matches(this, selector);
   }
@@ -669,6 +695,16 @@ function makeEvent(type, props) {
     },
     props || {}
   );
+}
+
+// Konstruktor event buatan untuk window stub. Event yang dibuat skrip selalu
+// isTrusted: false, seperti event dari dispatchEvent() di browser.
+function StubMouseEvent(type, init) {
+  Object.assign(this, makeEvent(type), { isTrusted: false }, init || {});
+}
+
+function StubPointerEvent(type, init) {
+  Object.assign(this, makeEvent(type), { isTrusted: false, pointerId: 1, pointerType: 'mouse', isPrimary: true }, init || {});
 }
 
 /* -------------------------------------------------------------- kanvas */
@@ -1008,6 +1044,8 @@ function createWindow(doc, options) {
       protocol: 'https:',
       host: 'example.test'
     },
+    MouseEvent: StubMouseEvent,
+    PointerEvent: StubPointerEvent,
     innerWidth: 1280,
     innerHeight: 800,
     scrollX: 0,
