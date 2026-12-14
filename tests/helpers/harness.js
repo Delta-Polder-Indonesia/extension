@@ -756,7 +756,8 @@ class StubDocument {
 
   addEventListener(type, fn, options) {
     const capture = options === true || (options && options.capture === true);
-    (this.listeners[type] || (this.listeners[type] = [])).push({ fn, capture });
+    const passive = !!(options && options.passive === true);
+    (this.listeners[type] || (this.listeners[type] = [])).push({ fn, capture, passive });
   }
 
   removeEventListener(type, fn) {
@@ -1112,6 +1113,8 @@ function loadContent(options) {
   win.__IC_TEST__ = true;
   const sandbox = vm.createContext(win);
   runScript(sandbox, 'content.js');
+  // `repeat` memuat berkas yang sama dua kali, seperti injeksi ganda.
+  if (opts.repeat) runScript(sandbox, 'content.js');
   return {
     window: sandbox,
     document: doc,
@@ -1189,7 +1192,7 @@ function makeClock(start) {
 function loadBackground(options) {
   const opts = options || {};
   const clock = makeClock(opts.start || 1000000);
-  const calls = { sendMessage: [], capture: [], badge: [], tabsGet: [], windowsGet: [], injected: [] };
+  const calls = { sendMessage: [], capture: [], badge: [], tabsGet: [], windowsGet: [], injected: [], css: [] };
   const listeners = {};
   const state = {
     active: opts.active !== false,
@@ -1302,7 +1305,8 @@ function loadBackground(options) {
         if (o.files.indexOf('color-panel.js') >= 0) state.colorInstalled = true;
         return Promise.resolve();
       },
-      insertCSS() {
+      insertCSS(o) {
+        calls.css.push(o.files);
         return Promise.resolve();
       }
     }

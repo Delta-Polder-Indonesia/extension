@@ -2500,17 +2500,11 @@
     schedulePaint();
   }
 
-  function onClick(e) {
-    if (!active || colorPicking()) return;
-    if (isUiNode(e.target)) return; // panel menangani kliknya sendiri.
-
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
-
+  // Salin data elemen yang ditunjuk. Dipakai onClick dan sentuhan (touchend):
+  // touchstart yang ditahan membuat browser tidak lagi mengirim click untuk
+  // ketukan itu, sehingga salinan harus dilakukan dari touchend.
+  function copyElement(el) {
     if (panelOpen) closePanel();
-
-    var el = e.target;
     if (!el || el.nodeType !== 1) return;
     hovered = el;
     paint(el);
@@ -2523,11 +2517,39 @@
     }, 420);
   }
 
+  function onClick(e) {
+    if (!active || colorPicking()) return;
+    if (isUiNode(e.target)) return; // panel menangani kliknya sendiri.
+
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+
+    copyElement(e.target);
+  }
+
   function onAuxClick(e) {
     if (!active || colorPicking() || isUiNode(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
     if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+  }
+
+  // Event yang membuat tombol atau kontrol halaman bereaksi sebelum click.
+  var SWALLOW_EVENTS = ['pointerdown', 'pointerup', 'mouseup', 'touchstart', 'touchend'];
+
+  // Event di atas ditahan penuh saat mode inspeksi aktif, supaya klik untuk
+  // menyalin tidak ikut memicu aksi halaman. Event di dalam UI ekstensi tetap
+  // lolos agar panel bisa dipakai normal.
+  function onSwallow(e) {
+    if (!active || colorPicking() || isUiNode(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    if (e.type === 'touchend') {
+      var touch = e.changedTouches && e.changedTouches[0];
+      copyElement(touch && touch.target ? touch.target : e.target);
+    }
   }
 
   function onKeyDown(e) {
@@ -2636,6 +2658,10 @@
   document.addEventListener('mousedown', function (e) {
     if (active && !colorPicking() && !isUiNode(e.target)) e.preventDefault();
   }, true);
+  SWALLOW_EVENTS.forEach(function (type) {
+    // touchstart wajib non-pasif: listener pasif tidak bisa preventDefault.
+    document.addEventListener(type, onSwallow, { capture: true, passive: false });
+  });
   document.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('scroll', onReposition, true);
   window.addEventListener('resize', onResize);
