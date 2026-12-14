@@ -1213,23 +1213,52 @@
       (v.length >= 40 && /^[\w\-+/=]+$/.test(v) && /\d/.test(v) && /[a-z]/.test(v) && /[A-Z]/.test(v));
   }
 
-  function sanitizeSourceUrl(value) {
+  // Batas kedalaman URL bersarang di dalam nilai parameter.
+  var MAX_SOURCE_URL_DEPTH = 5;
+
+  // Dekode bagian URL (nama atau nilai parameter). Escape yang tidak valid
+  // dibiarkan apa adanya, sehingga satu escape rusak tidak menghalangi
+  // pemeriksaan escape lainnya.
+  function decodeSourcePart(text) {
+    return String(text).replace(/(?:%[0-9a-fA-F]{2})+/g, function (run) {
+      try {
+        return decodeURIComponent(run);
+      } catch (err) {
+        return run.replace(/%[0-9a-fA-F]{2}/g, function (one) {
+          try {
+            return decodeURIComponent(one);
+          } catch (err2) {
+            return one;
+          }
+        });
+      }
+    });
+  }
+
+  /**
+   * Sensor URL sumber (halaman, stylesheet, atau nilai token). Nama
+   * parameter dinormalkan dulu; nilai parameter yang berisi URL lain,
+   * terenkode maupun tidak dan boleh berlapis, ikut diperiksa sampai
+   * MAX_SOURCE_URL_DEPTH tingkat. Bila pemisah query/fragment di luar nilai
+   * parameter masih terenkode dan hasil dekodenya menyimpan parameter
+   * rahasia, seluruh nilai disensor.
+   */
+  function sanitizeSourceUrl(value, depth) {
+    var level = depth || 0;
+    var text = String(value || '');
     var redactNextPathSegment = false;
-    return String(value || '')
-      .replace(/([?&#])([^?&#=\s]+)=([^&#\s]*)/g, function (match, sep, name, raw) {
-        var decodedName = name;
-        var decodedValue = raw;
-        try {
-          decodedName = decodeURIComponent(name.replace(/\+/g, ' '));
-        } catch (err) {
-          // Nama tidak valid sebagai URI: periksa apa adanya.
-        }
-        try {
-          decodedValue = decodeURIComponent(raw.replace(/\+/g, ' '));
-        } catch (err) {
-          // Nilai tidak valid sebagai URI: periksa apa adanya.
-        }
-        return sourceNameIsSecret(decodedName) || sourceLooksSecret(decodedValue) ? sep + name + '=' + SOURCE_REDACTED : match;
+    var out = text
+      .replace(/([?&#])([^?&#=\s]+?)(=|%3[dD])([^?&#\s]*)/g, function (match, sep, name, eq, raw) {
+        var decodedName = decodeSourcePart(name.replace(/\+/g, ' '));
+        var decodedValue = decodeSourcePart(raw.replace(/\+/g, ' '));
+        if (sourceNameIsSecret(decodedName) || sourceLooksSecret(decodedValue)) return sep + name + eq + SOURCE_REDACTED;
+        if (level >= MAX_SOURCE_URL_DEPTH) return match;
+        // Nilai tanpa escape persen diperiksa apa adanya supaya bagian
+        // lainnya tidak ikut terkodekan ulang.
+        var nestedInput = raw.indexOf('%') === -1 ? raw : decodedValue;
+        var nested = sanitizeSourceUrl(nestedInput, level + 1);
+        if (nested === nestedInput) return match;
+        return sep + name + eq + (nestedInput === raw ? nested : encodeURIComponent(nested));
       })
       // Token dapat muncul langsung sebagai segmen path, atau sebagai nilai
       // setelah segmen bernama token/access_token/session dan sejenisnya.
@@ -1245,6 +1274,18 @@
         return redact ? slash + SOURCE_REDACTED : match;
       })
       .replace(/(\/\/[^/?#\s]*:)([^@/?#\s]+)(@)/g, '$1' + SOURCE_REDACTED + '$3');
+    if (level >= MAX_SOURCE_URL_DEPTH) return out;
+    // Pemisah query/fragment yang masih terenkode (satu atau beberapa lapis,
+    // termasuk di luar nilai parameter): periksa hasil dekodenya.
+    if (!/%(?:25)*(?:3[fF]|26|23)/.test(out)) return out;
+    var decodedText = decodeSourcePart(out);
+    if (decodedText === out) return out;
+    var inner = sanitizeSourceUrl(decodedText, level + 1);
+    if (inner === decodedText) return out;
+    // Tingkat teratas bisa berupa URL biasa: jangan mengubah bentuknya,
+    // sensor seluruhnya. Di dalam parameter, hasil scrub dikembalikan ke
+    // bentuk terenkode.
+    return level === 0 ? SOURCE_REDACTED : encodeURIComponent(inner);
   }
 
   function sanitizeSourceText(value) {
