@@ -703,6 +703,109 @@ test('parameter URL bernama rahasia disensor, URL lain tidak berubah', () => {
   assert.ok(!hooks.outerHtml(link).text.includes('abc123'));
 });
 
+test('nama parameter terenkode persen dikenali sebagai parameter rahasia', () => {
+  const { hooks, document } = loadContent();
+  assert.equal(hooks.scrubUrl('https://x.test/a?api%5Fkey=secret123'), 'https://x.test/a?api%5Fkey=(disensor)');
+  assert.equal(hooks.scrubUrl('https://x.test/a?%61pi_key=secret123'), 'https://x.test/a?%61pi_key=(disensor)');
+  assert.equal(hooks.scrubUrl('https://x.test/a?API%5FKEY=secret123'), 'https://x.test/a?API%5FKEY=(disensor)');
+  assert.equal(hooks.scrubUrl('https://x.test/a?access%20token=abc123'), 'https://x.test/a?access%20token=(disensor)');
+  // Tanda sama dengan yang terenkode tetap memisahkan nama dan nilai.
+  assert.equal(hooks.scrubUrl('https://x.test/a?token%3Dabc123'), 'https://x.test/a?token%3D(disensor)');
+  assert.equal(hooks.scrubUrl('https://x.test/a?token%3dabc123'), 'https://x.test/a?token%3d(disensor)');
+  // Nama yang tidak rahasia tetap utuh, begitu pula nilai yang memuat %3D.
+  assert.equal(hooks.scrubUrl('https://x.test/a?api%5Fversion=2&page%5Fsize=20'), 'https://x.test/a?api%5Fversion=2&page%5Fsize=20');
+  assert.equal(hooks.scrubUrl('https://x.test/a?filter=id%3D5'), 'https://x.test/a?filter=id%3D5');
+
+  const link = withAttrs(document, 'a', { href: 'https://x.test/a?api%5Fkey=secret123' });
+  const block = hooks.attributeBlock(link);
+  assert.ok(!block.includes('secret123'), block);
+  assert.match(block, /href\s+: https:\/\/x\.test\/a\?api%5Fkey=\(disensor\)/);
+  assert.ok(!hooks.outerHtml(link).text.includes('secret123'));
+});
+
+test('parameter rahasia di dalam nilai parameter bersarang ikut disensor', () => {
+  const { hooks, document } = loadContent();
+  // URL bersarang terenkode: hanya parameter rahasia di dalamnya yang disensor.
+  assert.equal(
+    hooks.scrubUrl('https://x.test/redirect?next=https%3A%2F%2Fother.test%2Fcallback%3Faccess_token%3Dsecret123'),
+    'https://x.test/redirect?next=https%3A%2F%2Fother.test%2Fcallback%3Faccess_token%3D(disensor)'
+  );
+  // URL bersarang tanpa enkode.
+  assert.equal(
+    hooks.scrubUrl('https://x.test/redirect?next=https://other.test/callback?access_token=secret123'),
+    'https://x.test/redirect?next=https://other.test/callback?access_token=(disensor)'
+  );
+  // Di dalam fragment; parameter lain tetap utuh.
+  assert.equal(
+    hooks.scrubUrl('https://x.test/a?page=2#next=https%3A%2F%2Fother.test%2Fcb%3Ftoken%3Dsecret123'),
+    'https://x.test/a?page=2#next=https%3A%2F%2Fother.test%2Fcb%3Ftoken%3D(disensor)'
+  );
+  // Pemisah & yang terenkode di dalam nilai, dan dua lapis enkode.
+  assert.equal(hooks.scrubUrl('https://x.test/a?a=1%26token%3Dsecret123'), 'https://x.test/a?a=1%26token%3D(disensor)');
+  assert.equal(
+    hooks.scrubUrl('https://x.test/r?next=https%253A%252F%252Fother.test%252Fcb%253Faccess_token%253Dsecret123'),
+    'https://x.test/r?next=https%253A%252F%252Fother.test%252Fcb%253Faccess_token%253D(disensor)'
+  );
+  // Tanda % liar tidak menghalangi pemeriksaan.
+  assert.equal(
+    hooks.scrubUrl('https://x.test/a?next=https%3A%2F%2Fother.test%2Fcb%3Ftoken%3Dsecret123%'),
+    'https://x.test/a?next=https%3A%2F%2Fother.test%2Fcb%3Ftoken%3D(disensor)'
+  );
+  // Pemisah terenkode di luar nilai parameter: seluruh nilai disensor.
+  assert.equal(hooks.scrubUrl('https%3A%2F%2Fother.test%2Fcb%3Faccess_token%3Dsecret123'), '(disensor)');
+  assert.equal(hooks.scrubUrl('https://x.test/cb%3Ftoken%3Dabc123?access_token=xyz789'), '(disensor)');
+
+  const link = withAttrs(document, 'a', { href: 'https://x.test/redirect?next=https%3A%2F%2Fother.test%2Fcb%3Faccess_token%3Dsecret123' });
+  const block = hooks.attributeBlock(link);
+  assert.ok(!block.includes('secret123'), block);
+  assert.ok(!hooks.outerHtml(link).text.includes('secret123'));
+});
+
+test('nilai parameter bersarang tanpa rahasia tidak mengubah URL', () => {
+  const { hooks } = loadContent();
+  const urls = [
+    'https://x.test/a?page=2&q=secret123',
+    'https://x.test/a?next=https://other.test/cb?page=2',
+    'https://x.test/a?next=https%3A%2F%2Fother.test%2Fcb%3Fpage%3D2',
+    'https://x.test/a?next=/cb?page=2&v=3',
+    'https://x.test/a?q=abc?def=ghi',
+    'https://x.test/a?q=abc#def=ghi',
+    'https://x.test/search?q=what%3Fwhy',
+    'https://x.test/a%3Fb/c',
+    'https://x.test/a?msg=100%25%26x%3D1',
+    'https://x.test:8443/a/b?x=1#top'
+  ];
+  for (const url of urls) assert.equal(hooks.scrubUrl(url), url, url);
+  // URL lain di dalam srcset yang sama tidak ikut berubah.
+  assert.equal(
+    hooks.scrubUrl('https://x.test/a.png?token=abc 1x, https://x.test/b.png 2x'),
+    'https://x.test/a.png?token=(disensor) 1x, https://x.test/b.png 2x'
+  );
+});
+
+test('URL bersarang diproses sampai lima lapis dan dihentikan tanpa macet', () => {
+  const { hooks } = loadContent();
+  const nested = 'https://other.test/cb?access_token=secret123';
+  const safe = 'https://other.test/cb?access_token=(disensor)';
+  const wrap = (url, times) => {
+    let out = url;
+    for (let i = 0; i < times; i++) out = encodeURIComponent(out);
+    return out;
+  };
+
+  for (let layers = 1; layers <= 5; layers++) {
+    assert.equal(
+      hooks.scrubUrl('https://x.test/r?next=' + wrap(nested, layers)),
+      'https://x.test/r?next=' + wrap(safe, layers),
+      'lapisan ' + layers
+    );
+  }
+  // Di luar batas kedalaman: berhenti dan mengembalikan string.
+  const deep = 'https://x.test/r?next=' + wrap(nested, 6);
+  assert.doesNotThrow(() => hooks.scrubUrl(deep));
+  assert.equal(typeof hooks.scrubUrl(deep), 'string');
+});
+
 test('atribut non-sensitif yang diperlukan untuk inspeksi tetap tersedia', () => {
   const { hooks, document } = loadContent();
   const el = withAttrs(document, 'img', {

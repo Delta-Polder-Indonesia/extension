@@ -23,6 +23,8 @@
 
   var MAX_HTML = 500;
   var MAX_SVG = 2000;
+  // Batas kedalaman URL bersarang di dalam nilai parameter.
+  var MAX_URL_DEPTH = 5;
   var TOAST_MS = 1500;
   // Batas baris per bagian kartu hover agar kartu tidak menutupi halaman.
   var MAX_TIP_ROWS = 8;
@@ -481,20 +483,65 @@
     return isSecretName(name);
   }
 
-  // Sensor parameter URL bernama rahasia (query dan fragment) serta kata
-  // sandi pada userinfo URL. URL tanpa parameter rahasia tidak berubah.
-  function scrubUrl(value) {
-    return String(value)
-      .replace(/([?&#][^?&#=\s]*=)([^&#\s]*)/g, function (match, head, raw) {
-        var decoded = raw;
-        try {
-          decoded = decodeURIComponent(raw);
-        } catch (err) {
-          // Nilai tidak valid sebagai URI: periksa apa adanya.
-        }
-        return isSecretParam(head.slice(1, -1)) || looksSecret(decoded) ? head + REDACTED : match;
+  // Dekode bagian URL (nama atau nilai parameter). Escape yang tidak valid
+  // dibiarkan apa adanya, sehingga satu escape rusak tidak menghalangi
+  // pemeriksaan escape lainnya.
+  function decodeUrlPart(text) {
+    return String(text).replace(/(?:%[0-9a-fA-F]{2})+/g, function (run) {
+      try {
+        return decodeURIComponent(run);
+      } catch (err) {
+        return run.replace(/%[0-9a-fA-F]{2}/g, function (one) {
+          try {
+            return decodeURIComponent(one);
+          } catch (err2) {
+            return one;
+          }
+        });
+      }
+    });
+  }
+
+  /**
+   * Sensor parameter URL bernama rahasia (query dan fragment) serta kata
+   * sandi pada userinfo URL. URL tanpa parameter rahasia tidak berubah.
+   *
+   * Nama parameter dinormalkan dulu (api%5Fkey sama dengan api_key). Nilai
+   * parameter yang berisi URL lain, terenkode maupun tidak dan boleh
+   * berlapis, ikut diperiksa sampai MAX_URL_DEPTH tingkat; hanya parameter
+   * rahasia di dalamnya yang disensor. Bila pemisah query/fragment di luar
+   * nilai parameter masih terenkode dan hasil dekodenya menyimpan parameter
+   * rahasia, seluruh nilai disensor.
+   */
+  function scrubUrl(value, depth) {
+    var level = depth || 0;
+    var text = String(value);
+    var out = text
+      .replace(/([?&#])([^?&#=\s]*?)(=|%3[dD])([^?&#\s]*)/g, function (match, sep, rawName, eq, raw) {
+        var name = decodeUrlPart(rawName);
+        var decoded = decodeUrlPart(raw);
+        if (isSecretParam(name) || looksSecret(decoded)) return sep + rawName + eq + REDACTED;
+        if (level >= MAX_URL_DEPTH) return match;
+        // Nilai tanpa escape persen diperiksa apa adanya supaya bagian
+        // lainnya tidak ikut terkodekan ulang.
+        var nestedInput = raw.indexOf('%') === -1 ? raw : decoded;
+        var nested = scrubUrl(nestedInput, level + 1);
+        if (nested === nestedInput) return match;
+        return sep + rawName + eq + (nestedInput === raw ? nested : encodeURIComponent(nested));
       })
       .replace(/(\/\/[^/?#\s]*:)([^@/?#\s]+)(@)/g, '$1' + REDACTED + '$3');
+    if (level >= MAX_URL_DEPTH) return out;
+    // Pemisah query/fragment yang masih terenkode (satu atau beberapa lapis,
+    // termasuk di luar nilai parameter): periksa hasil dekodenya.
+    if (!/%(?:25)*(?:3[fF]|26|23)/.test(out)) return out;
+    var decodedText = decodeUrlPart(out);
+    if (decodedText === out) return out;
+    var inner = scrubUrl(decodedText, level + 1);
+    if (inner === decodedText) return out;
+    // Tingkat teratas bisa berupa URL biasa: jangan mengubah bentuknya,
+    // sensor seluruhnya. Di dalam parameter, hasil scrub dikembalikan ke
+    // bentuk terenkode.
+    return level === 0 ? REDACTED : encodeURIComponent(inner);
   }
 
   function normalizeHint(text) {

@@ -590,6 +590,110 @@ test('sanitasi URL menyensor token kredensial pada segmen path dan seluruh jalur
   }
 });
 
+test('sanitizeSourceUrl mengenali nama parameter terenkode dan parameter bersarang', () => {
+  assert.equal(hooks.sanitizeSourceUrl('https://x.test/a?api%5Fkey=secret123'), 'https://x.test/a?api%5Fkey=(disensor)');
+  assert.equal(hooks.sanitizeSourceUrl('https://x.test/a?%61pi_key=secret123'), 'https://x.test/a?%61pi_key=(disensor)');
+  assert.equal(hooks.sanitizeSourceUrl('https://x.test/a?token%3Dabc123'), 'https://x.test/a?token%3D(disensor)');
+  // URL bersarang terenkode dan tanpa enkode.
+  assert.equal(
+    hooks.sanitizeSourceUrl('https://x.test/redirect?next=https%3A%2F%2Fother.test%2Fcallback%3Faccess_token%3Dsecret123'),
+    'https://x.test/redirect?next=https%3A%2F%2Fother.test%2Fcallback%3Faccess_token%3D(disensor)'
+  );
+  assert.equal(
+    hooks.sanitizeSourceUrl('https://x.test/redirect?next=https://other.test/callback?access_token=secret123'),
+    'https://x.test/redirect?next=https://other.test/callback?access_token=(disensor)'
+  );
+  assert.equal(
+    hooks.sanitizeSourceUrl('https://x.test/a?page=2#next=https%3A%2F%2Fother.test%2Fcb%3Ftoken%3Dsecret123'),
+    'https://x.test/a?page=2#next=https%3A%2F%2Fother.test%2Fcb%3Ftoken%3D(disensor)'
+  );
+  assert.equal(hooks.sanitizeSourceUrl('https://x.test/a?a=1%26token%3Dsecret123'), 'https://x.test/a?a=1%26token%3D(disensor)');
+  assert.equal(
+    hooks.sanitizeSourceUrl('https://x.test/r?next=https%253A%252F%252Fother.test%252Fcb%253Faccess_token%253Dsecret123'),
+    'https://x.test/r?next=https%253A%252F%252Fother.test%252Fcb%253Faccess_token%253D(disensor)'
+  );
+  // Tanda % liar tidak menghalangi pemeriksaan.
+  assert.equal(
+    hooks.sanitizeSourceUrl('https://x.test/a?next=https%3A%2F%2Fother.test%2Fcb%3Ftoken%3Dsecret123%'),
+    'https://x.test/a?next=https%3A%2F%2Fother.test%2Fcb%3Ftoken%3D(disensor)'
+  );
+  // Segmen path bernama session di dalam nilai bersarang ikut disensor.
+  assert.equal(
+    hooks.sanitizeSourceUrl('https://x.test/a?next=https%3A%2F%2Fcdn.test%2Fsession%2Fabc123%2Ftheme.css'),
+    'https://x.test/a?next=https%3A%2F%2Fcdn.test%2Fsession%2F(disensor)%2Ftheme.css'
+  );
+  assert.equal(
+    hooks.sanitizeSourceUrl('https://x.test/a?next=https://cdn.test/session/abc123/theme.css'),
+    'https://x.test/a?next=https://cdn.test/session/(disensor)/theme.css'
+  );
+  // Pemisah terenkode di luar nilai parameter: seluruh nilai disensor.
+  assert.equal(hooks.sanitizeSourceUrl('https%3A%2F%2Fother.test%2Fcb%3Faccess_token%3Dsecret123'), '(disensor)');
+  assert.equal(hooks.sanitizeSourceUrl('https://x.test/cb%3Ftoken%3Dabc123?access_token=xyz789'), '(disensor)');
+
+  const urls = [
+    'https://x.test/a?page=2&q=secret123',
+    'https://x.test/a?next=https://other.test/cb?page=2',
+    'https://x.test/a?next=https%3A%2F%2Fother.test%2Fcb%3Fpage%3D2',
+    'https://x.test/a?q=abc?def=ghi',
+    'https://x.test/search?q=what%3Fwhy',
+    'https://x.test/a%3Fb/c',
+    'https://x.test/a?msg=100%25%26x%3D1',
+    'https://x.test/a?filter=id%3D5'
+  ];
+  for (const url of urls) assert.equal(hooks.sanitizeSourceUrl(url), url, url);
+});
+
+test('parameter bersarang pada URL sumber tidak bocor ke JSON, CSS, dan teks sumber', () => {
+  const url = 'https://site.test/halaman?next=https%3A%2F%2Fother.test%2Fcb%3Faccess_token%3Dsecret123';
+  const token = {
+    name: '--theme',
+    value: '#123456',
+    selector: ':root',
+    href: url,
+    conditions: [],
+    important: false,
+    sheet: 0,
+    effective: true,
+    effectiveValue: '#123456'
+  };
+  const json = hooks.buildPaletteJson({
+    url,
+    title: 'Tema',
+    elementsScanned: 1,
+    truncated: false,
+    colors: [],
+    rootTokens: [token]
+  });
+  const css = hooks.buildCssVariables([], [token], { url });
+  const source = hooks.tokenSourceText(token);
+
+  for (const output of [json, css, source]) {
+    assert.ok(!output.includes('secret123'), output);
+    assert.ok(output.includes('(disensor)'), output);
+  }
+});
+
+test('URL sumber bersarang diproses sampai lima lapis dan dihentikan tanpa macet', () => {
+  const nested = 'https://other.test/cb?access_token=secret123';
+  const safe = 'https://other.test/cb?access_token=(disensor)';
+  const wrap = (url, times) => {
+    let out = url;
+    for (let i = 0; i < times; i++) out = encodeURIComponent(out);
+    return out;
+  };
+
+  for (let layers = 1; layers <= 5; layers++) {
+    assert.equal(
+      hooks.sanitizeSourceUrl('https://x.test/r?next=' + wrap(nested, layers)),
+      'https://x.test/r?next=' + wrap(safe, layers),
+      'lapisan ' + layers
+    );
+  }
+  const deep = 'https://x.test/r?next=' + wrap(nested, 6);
+  assert.doesNotThrow(() => hooks.sanitizeSourceUrl(deep));
+  assert.equal(typeof hooks.sanitizeSourceUrl(deep), 'string');
+});
+
 test('batas kedalaman aturan CSS menandai cascade tidak lengkap', () => {
   let nested = styleRule(':root', { '--deep': '#123456' });
   for (let i = 0; i < 7; i++) nested = groupRule(0, [nested]);
