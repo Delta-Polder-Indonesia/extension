@@ -437,3 +437,100 @@ test('antrean badge dilepas saat tab ditutup', async () => {
   release();
   await pending;
 });
+
+test('injeksi on-demand: content.js dan content.css disuntikkan saat ekstensi diaktifkan', async () => {
+  const bg = loadBackground({ contentInstalled: false, colorInstalled: false });
+  const tab = { id: 21, url: 'https://example.test/halaman' };
+  const toggles = () => JSON.parse(JSON.stringify(bg.calls.sendMessage.filter((m) => m.type === 'IC_TOGGLE')));
+
+  // Tab baru tidak punya content script sampai pengguna mengaktifkan ekstensi.
+  assert.deepEqual(plain(bg.calls.injected), []);
+  bg.listeners.action(tab);
+  await flush();
+  assert.deepEqual(plain(bg.calls.injected), [['content.js']]);
+  assert.deepEqual(plain(bg.calls.css), [['content.css']]);
+  assert.deepEqual(toggles(), [{ type: 'IC_TOGGLE', open: true }]);
+
+  // Aktivasi berikutnya cukup menanyakan status; tidak ada injeksi kedua.
+  bg.clock.advance(301);
+  bg.listeners.command('toggle-inspect', tab);
+  await flush();
+  assert.deepEqual(plain(bg.calls.injected), [['content.js']]);
+  assert.deepEqual(plain(bg.calls.css), [['content.css']]);
+  assert.deepEqual(toggles(), [
+    { type: 'IC_TOGGLE', open: true },
+    { type: 'IC_TOGGLE', open: false }
+  ]);
+  assert.equal(bg.hooks.contentInFlight.size, 0);
+});
+
+test('guard injeksi: klik ikon dan pintasan warna bersamaan hanya menyuntik content.js sekali', async () => {
+  const bg = loadBackground({ contentInstalled: false, colorInstalled: false });
+  const tab = { id: 22, url: 'https://example.test/halaman' };
+
+  bg.listeners.action(tab);
+  bg.listeners.command('toggle-color-panel', tab);
+  await flush();
+
+  assert.deepEqual(plain(bg.calls.injected), [['content.js'], ['color-data.js', 'color-panel.js']]);
+  assert.deepEqual(plain(bg.calls.css), [['content.css']]);
+  assert.equal(bg.hooks.contentInFlight.size, 0);
+});
+
+test('kunci injeksi dilepas saat tab dimuat ulang atau ditutup', async () => {
+  const bg = loadBackground({ contentInstalled: false });
+  const tab = { id: 23, url: 'https://example.test/halaman' };
+  const releases = [];
+  bg.chrome.scripting.executeScript = () => new Promise((resolve) => { releases.push(resolve); });
+
+  // Injeksi pertama masih menggantung.
+  bg.listeners.action(tab);
+  await flush();
+  assert.equal(releases.length, 1);
+  assert.equal(bg.hooks.contentInFlight.size, 1);
+
+  // Tab dimuat ulang: dokumen lama hilang, kunci dilepas.
+  bg.listeners.updated(23, { status: 'loading' });
+  assert.equal(bg.hooks.contentInFlight.size, 0);
+
+  // Aktivasi berikutnya memulai injeksi baru untuk dokumen baru.
+  bg.clock.advance(301);
+  bg.listeners.command('toggle-inspect', tab);
+  await flush();
+  assert.equal(releases.length, 2);
+  assert.equal(bg.hooks.contentInFlight.size, 1);
+
+  // Injeksi lama yang selesai belakangan tidak boleh menghapus kunci baru.
+  releases[0]();
+  await flush();
+  assert.equal(bg.hooks.contentInFlight.size, 1);
+
+  releases[1]();
+  await flush();
+  assert.equal(bg.hooks.contentInFlight.size, 0);
+
+  // Tab ditutup saat injeksi berjalan: kunci dilepas.
+  bg.clock.advance(301);
+  bg.listeners.command('toggle-inspect', tab);
+  await flush();
+  assert.equal(bg.hooks.contentInFlight.size, 1);
+  bg.listeners.removed(23);
+  assert.equal(bg.hooks.contentInFlight.size, 0);
+});
+
+test('aktivasi tanpa URL tab tetap mencoba injeksi; halaman bawaan browser ditolak', async () => {
+  const bg = loadBackground({ contentInstalled: false });
+  // Tanpa izin host, objek tab dari pintasan boleh datang tanpa URL: injeksi
+  // yang menentukan apakah halaman bisa diinspeksi.
+  bg.listeners.command('toggle-inspect', { id: 31 });
+  await flush();
+  assert.deepEqual(plain(bg.calls.injected), [['content.js']]);
+  assert.equal(bg.state.panel, true);
+
+  // Halaman bawaan browser yang URL-nya diketahui tetap ditolak dengan badge N/A.
+  const other = loadBackground({ contentInstalled: false });
+  other.listeners.command('toggle-inspect', { id: 32, url: 'chrome://extensions' });
+  await flush();
+  assert.deepEqual(plain(other.calls.injected), []);
+  assert.deepEqual(other.calls.badge.filter((c) => c[0] === 'teks').map((c) => c[1].text), ['N/A']);
+});

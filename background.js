@@ -82,8 +82,10 @@ async function paintBadge(tabId, current, colorCurrent) {
   await setBadge(tabId, BADGE_OFF, '#00000000');
 }
 
-// Pastikan content.js terpasang pada tab lama yang dibuka sebelum ekstensi aktif.
-async function ensureContent(tabId) {
+// Content script tidak dipasang otomatis (tanpa content_scripts di manifest):
+// content.js + content.css disuntikkan saat pengguna mengaktifkan ekstensi,
+// dan hanya bila tab belum memilikinya.
+async function injectContent(tabId) {
   let current = await queryState(tabId);
   if (current) return current;
   try {
@@ -94,6 +96,23 @@ async function ensureContent(tabId) {
     current = null;
   }
   return current;
+}
+
+// Satu injeksi per tab pada satu waktu: klik ikon dan pintasan yang datang
+// bersamaan tidak boleh menyuntik dua kali. Kunci dilepas saat injeksi
+// selesai, tab dimuat ulang, atau tab ditutup.
+const contentInFlight = new Map();
+
+async function ensureContent(tabId) {
+  const pending = contentInFlight.get(tabId);
+  if (pending) return pending;
+  const task = injectContent(tabId);
+  contentInFlight.set(tabId, task);
+  try {
+    return await task;
+  } finally {
+    if (contentInFlight.get(tabId) === task) contentInFlight.delete(tabId);
+  }
 }
 
 // Detektor Warna dimuat on-demand agar halaman biasa tidak menanggung
@@ -139,8 +158,10 @@ function queueBadge(tabId, current, colorCurrent) {
 async function toggle(tabId, url) {
   if (!tabId) return;
 
-  if (!isReadableUrl(url)) {
-    // Halaman bawaan browser (chrome://, chrome web store) tidak bisa diinspeksi.
+  // URL tab boleh tidak diketahui tanpa izin host; biarkan injeksi yang
+  // menentukan. Halaman bawaan browser (chrome://, chrome web store) ditolak
+  // lebih dulu bila URL-nya diketahui.
+  if (url && !isReadableUrl(url)) {
     await setBadge(tabId, 'N/A', '#8A8474');
     return;
   }
@@ -182,7 +203,7 @@ async function runToggle(tabId) {
  */
 async function toggleColor(tabId, url, forceOpen) {
   if (!tabId) return { ok: false, open: false };
-  if (!isReadableUrl(url)) {
+  if (url && !isReadableUrl(url)) {
     await setBadge(tabId, 'N/A', '#8A8474');
     return { ok: false, open: false };
   }
@@ -302,7 +323,7 @@ async function captureActiveTab(tab) {
 
 // Tangkapan lossless PNG agar nilai piksel foto tidak bergeser oleh kompresi JPEG.
 async function captureColor(tab) {
-  if (!tab || !isReadableUrl(tab.url)) {
+  if (!tab || (tab.url && !isReadableUrl(tab.url))) {
     return { ok: false, error: 'Halaman ini tidak mendukung tangkapan piksel' };
   }
   try {
@@ -382,14 +403,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   inFlight.delete(tabId);
   colorInFlight.delete(tabId);
+  contentInFlight.delete(tabId);
   badgeChain.delete(tabId);
 });
 
 // Reset badge & kunci ketika tab pindah halaman.
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading') {
+    // Dokumen lama (beserta listener content script-nya) sudah hilang: lepas
+    // semua kunci tab agar aktivasi berikutnya menyuntik ke dokumen baru.
     inFlight.delete(tabId);
     colorInFlight.delete(tabId);
+    contentInFlight.delete(tabId);
     queueBadge(tabId, null, null);
   }
 });
@@ -400,6 +425,7 @@ if (globalThis.__IC_TEST__) {
   globalThis.__IC_TEST_HOOKS__ = {
     toggle: toggle,
     inFlight: inFlight,
+    contentInFlight: contentInFlight,
     toggleColor: toggleColor,
     colorInFlight: colorInFlight,
     captureColor: captureColor,

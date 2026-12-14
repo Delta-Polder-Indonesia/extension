@@ -1672,3 +1672,105 @@ test('scroll menggeser sorotan tanpa membangun ulang kartu', () => {
   window.dispatch('scroll');
   assert.equal(window.pendingFrames(), 0);
 });
+
+/* ------------------------------------------ intersep event pointer/touch */
+
+const SWALLOWED = ['pointerdown', 'pointerup', 'mouseup', 'touchstart', 'touchend'];
+
+test('mode inspeksi menahan pointerdown, pointerup, mouseup, touchstart, dan touchend di halaman', () => {
+  const { document, api } = loadContent();
+  const page = document.createElement('button');
+  document.body.appendChild(page);
+  // Listener sentuhan wajib non-pasif agar preventDefault benar-benar bekerja.
+  for (const type of ['touchstart', 'touchend']) {
+    const entries = document.listeners[type];
+    assert.equal(entries.length, 1, type);
+    assert.equal(entries[0].capture, true, type + ' harus capture');
+    assert.equal(entries[0].passive, false, type + ' tidak boleh pasif');
+  }
+
+  const seen = [];
+  // Listener halaman: capture yang dipasang setelah listener ekstensi, dan bubble.
+  for (const type of SWALLOWED) {
+    document.addEventListener(type, () => seen.push(type + ':capture'), true);
+    document.addEventListener(type, () => seen.push(type + ':bubble'), false);
+  }
+
+  api.activate();
+  for (const type of SWALLOWED) {
+    const ev = document.dispatch(type, makeEvent(type, { target: page }));
+    assert.equal(ev.defaultPrevented, true, type + ' harus di-preventDefault');
+    assert.equal(ev.immediateStopped, true, type + ' harus stopImmediatePropagation');
+    assert.deepEqual(seen, [], type + ' tidak boleh sampai ke listener halaman');
+  }
+});
+
+test('event pointer/touch tetap lolos saat mode mati, di UI ekstensi, dan saat Detektor Warna memilih', () => {
+  const { document, api, window } = loadContent();
+  const page = document.createElement('button');
+  document.body.appendChild(page);
+  const startButton = document.querySelector('.ic-start');
+  const seen = [];
+  for (const type of SWALLOWED) document.addEventListener(type, () => seen.push(type), false);
+
+  const expectPass = (target, label) => {
+    seen.length = 0;
+    for (const type of SWALLOWED) {
+      const ev = document.dispatch(type, makeEvent(type, { target: target }));
+      assert.equal(ev.defaultPrevented, false, label + ': ' + type);
+      assert.equal(ev.immediateStopped, false, label + ': ' + type);
+    }
+    assert.deepEqual(seen, SWALLOWED, label);
+  };
+
+  // Mode mati: semua event lolos.
+  expectPass(page, 'mode mati');
+
+  api.activate();
+
+  // Di dalam panel ekstensi: event tetap lolos supaya panel bisa dipakai normal.
+  expectPass(startButton, 'panel ekstensi');
+
+  // Detektor Warna sedang memilih: mode salin menahan diri.
+  window.__IC_COLOR_PANEL__ = { isPicking: () => true };
+  expectPass(page, 'Detektor Warna memilih');
+});
+
+test('ketukan menyalin dari touchend karena click tidak lagi dikirim setelah touchstart ditahan', () => {
+  const copied = [];
+  const { document, api } = loadContent({ clipboard: { writeText: (text) => { copied.push(text); return Promise.resolve(); } } });
+  const page = document.createElement('div');
+  page.setAttribute('id', 'kartu');
+  document.body.appendChild(page);
+
+  api.activate();
+  document.dispatch('touchstart', makeEvent('touchstart', { target: page }));
+  assert.equal(copied.length, 0, 'touchstart tidak boleh menyalin');
+
+  document.dispatch('touchend', makeEvent('touchend', { target: page, changedTouches: [{ target: page }] }));
+  assert.equal(copied.length, 1);
+  assert.match(copied[0], /kartu/);
+
+  // Elemen yang disentuh diambil dari changedTouches.
+  const other = document.createElement('span');
+  document.body.appendChild(other);
+  document.dispatch('touchend', makeEvent('touchend', { target: other, changedTouches: [{ target: page }] }));
+  assert.equal(copied.length, 2);
+  assert.match(copied[1], /kartu/);
+
+  // Mode mati: sentuhan tidak menyalin.
+  api.deactivate();
+  document.dispatch('touchend', makeEvent('touchend', { target: page, changedTouches: [{ target: page }] }));
+  assert.equal(copied.length, 2);
+});
+
+test('injeksi ganda content.js tidak menggandakan listener dan panel', () => {
+  const once = loadContent();
+  const twice = loadContent({ repeat: 2 });
+  for (const type of ['click', 'auxclick', 'pointermove', 'pointerdown', 'pointerup', 'mouseup', 'touchstart', 'touchend', 'keydown', 'mousedown']) {
+    assert.equal(twice.document.listeners[type].length, once.document.listeners[type].length, type);
+  }
+  assert.equal(twice.document.querySelectorAll('.ic-panel').length, 1);
+  assert.equal(twice.document.querySelectorAll('.ic-box').length, 1);
+  assert.equal(twice.document.querySelectorAll('.ic-tip').length, 1);
+});

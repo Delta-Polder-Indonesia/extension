@@ -39,20 +39,5 @@
       "description": "Buka / tutup Detektor Warna mandiri"
     }
   },
-  "content_scripts": [
-    {
-      "matches": [
-        "<all_urls>"
-      ],
-      "js": [
-        "content.js"
-      ],
-      "css": [
-        "content.css"
-      ],
-      "run_at": "document_idle",
-      "all_frames": false
-    }
-  ],
   "minimum_chrome_version": "110"
 }
